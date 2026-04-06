@@ -1,6 +1,6 @@
 # Effect
 
-Typed, composable effects for F#. Inspired by [Effect-TS](https://effect.website) and [ZIO](https://zio.dev).
+Typed, composable effects for F#.
 
 ```fsharp
 let getUser (id: int) : Effect<IAppEnv, AppError, User> =
@@ -29,14 +29,15 @@ Install only what you need:
 |---|---|
 | `Effect` | Core type, `effect { }` CE, combinators, schedules |
 | `Effect.DI` | Layer system for composable dependency injection |
-| `Effect.Concurrency` | Fibers, Ref, Deferred, Queue, parallel/race/timeout |
+| `Effect.Concurrency` | Fibers, Ref, Deferred, Queue, Stream, TestClock |
+| `Effect.Platform` | HttpClient, FileSystem, Console with typed errors |
 
 ## Quick start
 
 ### Core: typed errors + composition
 
 ```fsharp
-open Effect
+open Eff
 
 type AppError = NotFound | Unauthorized
 
@@ -140,7 +141,7 @@ let program =
         return value
     }
 
-// Queue: bounded async channel
+// Queue: bounded async channel (backed by System.Threading.Channels)
 let program =
     effect {
         let! q = Queue.bounded<unit, AppError, int> 5
@@ -149,6 +150,15 @@ let program =
         let! _ = EffectConcurrency.zipPar producer consumer
         return ()
     }
+
+// Stream: lazy async sequences with backpressure
+let program =
+    Stream.range 1 100
+    |> Stream.filter (fun x -> x % 2 = 0)
+    |> Stream.map (fun x -> x * x)
+    |> Stream.take 10
+    |> Stream.runCollect
+    |> Effect.run ()
 
 // Timeout
 let withTimeout =
@@ -161,15 +171,69 @@ let fastest =
     EffectConcurrency.raceAll [ server1; server2; server3 ]
 ```
 
+### Platform (Effect.Platform)
+
+```fsharp
+open Eff.Platform
+
+// HttpClient with typed errors
+let client = Http.fromHttpClient (new HttpClient())
+
+let fetchUser =
+    effect {
+        let! response = client.Get "https://api.example.com/users/1"
+        let! body = Http.getText response
+        return body
+    }
+
+// FileSystem with typed errors
+let fs = FileSystem.live
+
+let processFile =
+    effect {
+        let! content = FileSystem.readAllText "/data/input.txt" fs
+        let processed = content.ToUpper()
+        do! FileSystem.writeAllText "/data/output.txt" processed fs
+    }
+
+// Testable Console
+let tc = Console.testConsole ()
+tc.Input.Enqueue("Alice")
+
+let greet =
+    effect {
+        do! Console.writeLine "Name?" tc.Console
+        let! name = Console.readLine tc.Console
+        do! Console.writeLine $"Hello, {name.Value}!" tc.Console
+    }
+// tc.Output = ["Name?"; "Hello, Alice!"]
+```
+
 ## Cooperative cancellation
 
 `CancellationToken` flows through the entire effect chain. When a fiber is interrupted or a timeout fires, inner operations (`Effect.sleep`, `Queue.take`, `Deferred.await`, etc.) stop immediately.
 
 ```fsharp
-// External cancellation
 let cts = new CancellationTokenSource()
 cts.CancelAfter(1000)
 let! result = Effect.runWithCancellation myEnv cts.Token myEffect
+```
+
+## Testing with TestClock
+
+Test time-dependent effects without real delays:
+
+```fsharp
+let clock = TestClock()
+
+let program = effect {
+    do! clock.Sleep 5000
+    return "done"
+}
+
+let resultTask = Effect.run () program
+clock.AdvanceByMillis 5000  // resolves instantly
+let! result = resultTask    // Ok "done"
 ```
 
 ## API overview
@@ -188,26 +252,38 @@ let! result = Effect.runWithCancellation myEnv cts.Token myEffect
 | `orElse` | Fallback on error |
 | `tap` / `tapError` | Side effects without changing value |
 | `forEach` / `collectAll` | Traverse lists |
-| `sleep` | Cancellation-aware delay |
+| `sleep` / `sleepTimeSpan` | Cancellation-aware delay |
+| `fromTask` / `fromTaskFn` | Wrap Tasks (eager / lazy) |
+| `isCancelled` | Check cancellation status |
 | `run` / `runWithCancellation` | Execute at the edge |
 
 ### Schedule module
 
-`once`, `recurs`, `spaced`, `exponential`, `maxRetries`, `jitter`
+`once`, `recurs`, `spaced`, `spacedN`, `exponential`, `exponentialN`, `maxRetries`, `jitter`
 
 ### Layer module
 
-`fromEffect`, `scoped`, `scopedDisposable`, `compose`, `merge`, `map`, `build`, `buildAndRun`
+`fromEffect`, `scoped`, `scopedDisposable`, `compose`, `merge`, `map`, `mapError`, `build`, `buildAndRun`
 
 ### Concurrency
 
 | Type | Operations |
 |---|---|
-| `Fiber` | `fork`, `join`, `interrupt`, `await`, `status` |
-| `Ref` | `make`, `get`, `set`, `update`, `modify`, `getAndSet` |
+| `Fiber` | `fork`, `forkEffect`, `join`, `interrupt`, `await`, `status` |
+| `Ref` | `make`, `get`, `set`, `update`, `modify`, `getAndSet`, `updateAndGet` |
 | `Deferred` | `make`, `succeed`, `fail`, `await`, `poll`, `state` |
-| `Queue` | `bounded`, `unbounded`, `put`, `take`, `offer`, `poll`, `size` |
+| `Queue` | `bounded`, `unbounded`, `put`, `take`, `offer`, `poll`, `size`, `isEmpty`, `isFull` |
+| `Stream` | `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `map`, `filter`, `flatMap`, `take`, `drop`, `grouped`, `throttle`, `merge`, `runCollect`, `runForEach`, `runFold`, `runDrain` |
+| `TestClock` | `Sleep`, `SleepTimeSpan`, `Advance`, `AdvanceByMillis`, `Set`, `WaitForSleepers` |
 | Combinators | `zipPar`, `raceAll`, `timeout`, `supervised` |
+
+### Platform
+
+| Service | Interface | Operations |
+|---|---|---|
+| `Http` | `IHttpClient` | `get`, `post`, `put`, `delete`, `send`, `getText`, `getBytes`, `getStream` |
+| `FileSystem` | `IFileSystem` | `readAllText`, `readAllBytes`, `readLines`, `writeAllText`, `writeAllBytes`, `appendText`, `exists`, `delete`, `copy`, `move`, `createDirectory`, `listFiles`, `listDirectories` |
+| `Console` | `IConsole` | `readLine`, `writeLine`, `write`, `writeError`, `testConsole` |
 
 ## Running the example
 
