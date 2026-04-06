@@ -1,0 +1,25 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>FeedAggregator</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="App.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Effect\Effect.fsproj" />
+    <ProjectReference Include="..\..\src\Effect.Concurrency\Effect.Concurrency.fsproj" />
+    <ProjectReference Include="..\..\src\Effect.Platform\Effect.Platform.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Firefly.Server" Version="0.1.0-alpha.1" />
+  </ItemGroup>
+
+</Project>
