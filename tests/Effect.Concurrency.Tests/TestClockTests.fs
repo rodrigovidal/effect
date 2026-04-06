@@ -1,9 +1,9 @@
-module EffectFs.Tests.TestClockTests
+module Eff.Tests.TestClockTests
 
 open System
 open System.Threading.Tasks
 open Xunit
-open EffectFs
+open Eff
 
 type ClockError = TimedOut
 

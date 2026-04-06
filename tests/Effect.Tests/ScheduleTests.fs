@@ -1,8 +1,8 @@
-module EffectFs.Tests.ScheduleTests
+module Eff.Tests.ScheduleTests
 
 open System
 open Xunit
-open EffectFs
+open Eff
 
 type RetryError = Transient | Fatal
 

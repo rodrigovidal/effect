@@ -1,8 +1,8 @@
-module EffectFs.Tests.CoreTests
+module Eff.Tests.CoreTests
 
 open System.Threading.Tasks
 open Xunit
-open EffectFs
+open Eff
 
 type TestError =
     | NotFound

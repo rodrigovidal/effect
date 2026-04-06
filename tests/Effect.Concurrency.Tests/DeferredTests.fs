@@ -1,8 +1,8 @@
-module EffectFs.Tests.DeferredTests
+module Eff.Tests.DeferredTests
 
 open System.Threading.Tasks
 open Xunit
-open EffectFs
+open Eff
 
 type DeferredError = Failed of string
 

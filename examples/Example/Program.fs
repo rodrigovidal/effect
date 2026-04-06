@@ -1,6 +1,6 @@
 open System
 open System.Threading.Tasks
-open EffectFs
+open Eff
 
 // ── Domain ──────────────────────────────────────────────────────
 

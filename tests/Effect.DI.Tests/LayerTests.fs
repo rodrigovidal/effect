@@ -1,8 +1,8 @@
-module EffectFs.Tests.LayerTests
+module Eff.Tests.LayerTests
 
 open System.Threading.Tasks
 open Xunit
-open EffectFs
+open Eff
 
 type LayerError =
     | BuildFailed of string

@@ -1,9 +1,9 @@
-module EffectFs.Tests.QueueTests
+module Eff.Tests.QueueTests
 
 open System
 open System.Threading.Tasks
 open Xunit
-open EffectFs
+open Eff
 
 type QueueError = QueueFailed
 

@@ -1,4 +1,4 @@
-namespace EffectFs
+namespace Eff
 
 open System
 open System.Threading.Tasks

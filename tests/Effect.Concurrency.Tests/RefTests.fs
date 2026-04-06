@@ -1,8 +1,8 @@
-module EffectFs.Tests.RefTests
+module Eff.Tests.RefTests
 
 open System.Threading.Tasks
 open Xunit
-open EffectFs
+open Eff
 
 type RefError = Oops
 

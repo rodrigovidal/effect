@@ -1,10 +1,10 @@
-module EffectFs.Tests.FiberTests
+module Eff.Tests.FiberTests
 
 open System
 open System.Threading
 open System.Threading.Tasks
 open Xunit
-open EffectFs
+open Eff
 
 type FiberError =
     | Boom

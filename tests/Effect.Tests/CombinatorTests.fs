@@ -1,8 +1,8 @@
-module EffectFs.Tests.CombinatorTests
+module Eff.Tests.CombinatorTests
 
 open System.Threading.Tasks
 open Xunit
-open EffectFs
+open Eff
 
 type TestError =
     | Oops

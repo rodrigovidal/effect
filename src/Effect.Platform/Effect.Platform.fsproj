@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageId>Effect.Platform</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Rodrigo Vidal Araujo</Authors>
+    <Description>Platform services for Effect. HttpClient, FileSystem, and Console with typed errors and dependency injection.</Description>
+    <PackageTags>effect;fsharp;http;filesystem;console;platform</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="PlatformError.fs" />
+    <Compile Include="HttpClient.fs" />
+    <Compile Include="FileSystem.fs" />
+    <Compile Include="Console.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Effect\Effect.fsproj" />
+  </ItemGroup>
+
+</Project>

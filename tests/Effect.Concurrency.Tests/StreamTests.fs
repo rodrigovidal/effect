@@ -1,10 +1,10 @@
-module EffectFs.Tests.StreamTests
+module Eff.Tests.StreamTests
 
 open System
 open System.Threading
 open System.Threading.Tasks
 open Xunit
-open EffectFs
+open Eff
 
 type StreamError = StreamFailed of string
 

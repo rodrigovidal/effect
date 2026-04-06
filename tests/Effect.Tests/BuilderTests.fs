@@ -1,8 +1,8 @@
-module EffectFs.Tests.BuilderTests
+module Eff.Tests.BuilderTests
 
 open System.Threading.Tasks
 open Xunit
-open EffectFs
+open Eff
 
 type AppError =
     | DbError of string
