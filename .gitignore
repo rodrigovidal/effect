@@ -1,0 +1,9 @@
+bin/
+obj/
+nupkgs/
+coverage/
+.ionide/
+*.user
+*.suo
+.vs/
+.vscode/
