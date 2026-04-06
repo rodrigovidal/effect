@@ -31,11 +31,11 @@ module FileSystem =
         | :? PathTooLongException as ex -> Error(PathTooLong ex.Message)
         | :? IOException as ex -> Error(IOError ex.Message)
 
-    let private wrapIOAsync (f: unit -> Threading.Tasks.Task<'A>) : Effect<unit, FileSystemError, 'A> =
+    let private wrapIOAsync (f: Threading.CancellationToken -> Threading.Tasks.Task<'A>) : Effect<unit, FileSystemError, 'A> =
         Effect(fun _ ct ->
             task {
                 try
-                    let! result = f ()
+                    let! result = f ct
                     return Ok result
                 with
                 | :? FileNotFoundException as ex -> return Error(FileNotFound ex.FileName)
@@ -48,26 +48,26 @@ module FileSystem =
     let live : IFileSystem =
         { new IFileSystem with
             member _.ReadAllText(path) =
-                wrapIOAsync (fun () -> File.ReadAllTextAsync(path))
+                wrapIOAsync (fun ct -> File.ReadAllTextAsync(path, ct))
 
             member _.ReadAllBytes(path) =
-                wrapIOAsync (fun () -> File.ReadAllBytesAsync(path))
+                wrapIOAsync (fun ct -> File.ReadAllBytesAsync(path, ct))
 
             member _.ReadLines(path) =
-                wrapIOAsync (fun () ->
+                wrapIOAsync (fun ct ->
                     task {
-                        let! lines = File.ReadAllLinesAsync(path)
+                        let! lines = File.ReadAllLinesAsync(path, ct)
                         return lines |> Array.toList
                     })
 
             member _.WriteAllText(path, content) =
-                wrapIOAsync (fun () -> task { do! File.WriteAllTextAsync(path, content) })
+                wrapIOAsync (fun ct -> task { do! File.WriteAllTextAsync(path, content, ct) })
 
             member _.WriteAllBytes(path, bytes) =
-                wrapIOAsync (fun () -> task { do! File.WriteAllBytesAsync(path, bytes) })
+                wrapIOAsync (fun ct -> task { do! File.WriteAllBytesAsync(path, bytes, ct) })
 
             member _.AppendText(path, content) =
-                wrapIOAsync (fun () -> task { do! File.AppendAllTextAsync(path, content) })
+                wrapIOAsync (fun ct -> task { do! File.AppendAllTextAsync(path, content, ct) })
 
             member _.Exists(path) =
                 Effect(fun _ _ ->

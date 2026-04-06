@@ -18,7 +18,9 @@ module Http =
         if response.IsSuccessStatusCode then
             Ok response
         else
-            Error(RequestFailed(response.ReasonPhrase |> Option.ofObj |> Option.defaultValue "Unknown", Some(int response.StatusCode)))
+            let error = RequestFailed(response.ReasonPhrase |> Option.ofObj |> Option.defaultValue "Unknown", Some(int response.StatusCode))
+            response.Dispose()
+            Error error
 
     let fromHttpClient (client: HttpClient) : IHttpClient =
         { new IHttpClient with

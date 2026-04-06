@@ -3,7 +3,7 @@ open System.Threading
 open System.Threading.Tasks
 open BenchmarkDotNet.Attributes
 open BenchmarkDotNet.Running
-open EffectFs
+open Eff
 
 [<MemoryDiagnoser>]
 [<SimpleJob(iterationCount = 20)>]
