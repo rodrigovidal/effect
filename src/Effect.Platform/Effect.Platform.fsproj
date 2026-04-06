@@ -10,6 +10,7 @@
     <PackageTags>effect;fsharp;http;filesystem;console;platform</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryType>git</RepositoryType>
+    <RepositoryUrl>https://github.com/rodrigovidal/effect</RepositoryUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 

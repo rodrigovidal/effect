@@ -10,6 +10,7 @@
     <PackageTags>effect;fsharp;dependency-injection;layers;resource-management</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryType>git</RepositoryType>
+    <RepositoryUrl>https://github.com/rodrigovidal/effect</RepositoryUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 
