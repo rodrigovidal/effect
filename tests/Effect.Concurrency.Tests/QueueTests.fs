@@ -266,16 +266,3 @@ let ``queue remains consistent after cancellation during take`` () =
         | Error e -> failwith $"Expected Ok, got Error: {e}"
     }
 
-[<Fact>]
-let ``queue implements IDisposable`` () =
-    task {
-        let program =
-            effect {
-                let! q = Queue.bounded<unit, QueueError, int> 5
-                (q :> System.IDisposable).Dispose()
-                return true
-            }
-
-        let! result = Effect.run () program
-        Assert.Equal(Ok true, result)
-    }

@@ -474,21 +474,7 @@ module Stream =
             task {
                 while not ct.IsCancellationRequested do
                     try
-                        do! queue.ItemAvailable.WaitAsync(ct)
-
-                        try
-                            do! queue.Lock.WaitAsync(ct)
-                        with ex ->
-                            queue.ItemAvailable.Release() |> ignore
-                            raise ex
-
-                        let item =
-                            try
-                                queue.Buffer.Dequeue()
-                            finally
-                                queue.Lock.Release() |> ignore
-
-                        queue.SpaceAvailable.Release() |> ignore
+                        let! item = queue.Channel.Reader.ReadAsync(ct)
                         do! emit item
                     with :? OperationCanceledException ->
                         ()
@@ -502,20 +488,7 @@ module Stream =
                 return!
                     run r ct (fun a ->
                         task {
-                            do! queue.SpaceAvailable.WaitAsync(ct)
-
-                            try
-                                do! queue.Lock.WaitAsync(ct)
-                            with ex ->
-                                queue.SpaceAvailable.Release() |> ignore
-                                raise ex
-
-                            try
-                                queue.Buffer.Enqueue(a)
-                            finally
-                                queue.Lock.Release() |> ignore
-
-                            queue.ItemAvailable.Release() |> ignore
+                            do! queue.Channel.Writer.WriteAsync(a, ct)
                         })
             })
 
