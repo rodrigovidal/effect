@@ -6,7 +6,7 @@
     <PackageId>Effect</PackageId>
     <Version>0.1.0</Version>
     <Authors>Rodrigo Vidal Araujo</Authors>
-    <Description>Typed, composable effects for F#. Inspired by Effect-TS and ZIO. Provides Effect&lt;R,E,A&gt; with typed errors, dependency injection via environment, computation expressions, retry/repeat schedules, and cooperative cancellation.</Description>
+    <Description>Typed, composable effects for F#. Provides Effect&lt;R,E,A&gt; with typed errors, dependency injection via environment, computation expressions, retry/repeat schedules, and cooperative cancellation.</Description>
     <PackageTags>effect;functional;fsharp;typed-errors;computation-expression;async;result</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryType>git</RepositoryType>
