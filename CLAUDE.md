@@ -1,0 +1,96 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Build & Test Commands
+
+```bash
+dotnet build                    # Build all projects
+dotnet test                     # Run all 235 tests across 4 test projects
+dotnet test --filter "FullyQualifiedName~CoreTests"  # Run a single test file
+dotnet pack --configuration Release --output ./nupkgs  # Create NuGet packages
+```
+
+Run examples:
+```bash
+dotnet run --project examples/url-shortener
+dotnet run --project examples/todo-api
+dotnet run --project examples/feed-aggregator
+```
+
+Coverage:
+```bash
+dotnet test --collect:"XPlat Code Coverage" --results-directory ./coverage
+reportgenerator -reports:"coverage/**/coverage.cobertura.xml" -targetdir:coverage/report -reporttypes:TextSummary
+```
+
+## Architecture
+
+Four NuGet packages with explicit dependency layers — users install only what they need:
+
+```
+Effect                  ← no dependencies, core type + CE + combinators + schedules
+Effect.DI               ← depends on Effect, composable dependency injection layers
+Effect.Concurrency      ← depends on Effect, fibers/ref/deferred/queue/stream/testclock
+Effect.Platform          ← depends on Effect, http/filesystem/console with typed errors
+```
+
+All packages share the `Eff` namespace. The core type is:
+
+```fsharp
+type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 'E>>)
+```
+
+- `'R` = environment (interface-based DI)
+- `'E` = typed error (discriminated union per domain)
+- `'A` = success value
+
+## Key Design Decisions
+
+- **Task-based, not Async**: All async uses `Task<_>` for .NET interop.
+- **CancellationToken flows everywhere**: Threaded through the Effect type, used by sleep/queue/deferred/fibers.
+- **Errors are typed, never thrown**: All failures go through `Result<'A, 'E>`. No hidden exceptions.
+- **Queue wraps Channel<T>**: `System.Threading.Channels` under the hood for performance.
+- **Push-based Stream**: `Stream<'R,'E,'A>` uses an emit callback for natural backpressure.
+- **Opaque concurrent types**: `Ref`, `Deferred`, `Queue` are classes with private state to prevent bypassing thread-safety.
+
+## File Compile Order (F# requires explicit ordering)
+
+- **Effect:** Core.fs -> Builder.fs -> Schedule.fs
+- **Effect.Concurrency:** Fiber.fs -> Ref.fs -> Deferred.fs -> Queue.fs -> Stream.fs -> TestClock.fs
+- **Effect.Platform:** PlatformError.fs -> HttpClient.fs -> FileSystem.fs -> Console.fs
+
+## Module Naming Conventions
+
+- Effect module functions: `Effect.succeed`, `Effect.map`, `Effect.run`
+- Schedule runner: `EffectSchedule.retry`, `EffectSchedule.repeat` (separate module to avoid F# partial module conflict)
+- Concurrency: `EffectConcurrency.fork`, `EffectConcurrency.zipPar`, `EffectConcurrency.raceAll`
+- Fiber operations: `Fiber.join`, `Fiber.interrupt`, `Fiber.await`
+- Data structures: `Ref.make`, `Queue.bounded`, `Deferred.await`, `Stream.fromList`
+- Platform: `Http.fromHttpClient`, `FileSystem.live`, `Console.testConsole`
+
+## CI/CD
+
+- **ci.yml**: Builds, tests, generates coverage, packs on push/PR to main
+- **publish.yml**: Triggered by `v*` tags. Packs with tag version, pushes to NuGet, creates GitHub release. Requires `NUGET_API_KEY` secret.
+
+Tag to publish: `git tag v0.1.0-alpha.3 && git push origin v0.1.0-alpha.3`
+
+## Target Framework
+
+All projects target **net10.0**. Examples use [Firefly.Server](https://www.nuget.org/packages/Firefly.Server) (Fire) which requires .NET 10.
+
+## Testing Patterns
+
+Tests use xUnit with `task { }` CE. All test modules are in `Eff.Tests.*` namespace:
+
+```fsharp
+[<Fact>]
+let ``description of behavior`` () =
+    task {
+        let! result = Effect.succeed 42 |> Effect.run ()
+        Assert.Equal(Ok 42, result)
+    }
+```
+
+Interfaces are mocked inline with F# object expressions. Platform services have built-in test doubles (`Console.testConsole()`, `Http.fromHttpClient` with mock handler).
