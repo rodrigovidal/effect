@@ -665,3 +665,26 @@ let ``supervised propagates exception from parent`` () =
 
         Assert.True(threw)
     }
+
+[<Fact>]
+let ``zipPar does not leave the first effect running when the second fails with a defect`` () =
+    task {
+        let mutable firstFinished = false
+
+        let first: Effect<unit, FiberError, int> =
+            effect {
+                do! Effect.sleep 200
+                firstFinished <- true
+                return 1
+            }
+
+        let second: Effect<unit, FiberError, int> =
+            Effect.succeed 2 |> Effect.map (fun _ -> failwith "defect in second")
+
+        let! ex =
+            Assert.ThrowsAsync<exn>(fun () -> EffectConcurrency.zipPar first second |> Effect.run () :> Task)
+
+        Assert.Equal("defect in second", ex.Message)
+        // zipPar must not return while the first effect is still running in the background.
+        Assert.True(firstFinished, "first effect was still running after zipPar returned")
+    }

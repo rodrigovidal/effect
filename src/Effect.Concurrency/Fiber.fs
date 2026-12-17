@@ -40,6 +40,10 @@ module Fiber =
             | Ok a -> Completed a
             | Error e -> Failed e
 
+    /// Waits for the fiber and returns its result. A typed failure of the fiber becomes this
+    /// effect's typed error. If the fiber was interrupted, join propagates the cancellation as an
+    /// OperationCanceledException, as cancellation does everywhere else in the library; use
+    /// Fiber.await to get interruption as a value (None) instead.
     let join (fiber: Fiber<'E, 'A>) : Effect<'R, 'E, 'A> =
         Effect(fun _ _ ->
             task {
@@ -72,6 +76,8 @@ module Fiber =
                 return (Ok(): Result<unit, 'E2>)
             })
 
+    /// Waits for the fiber without throwing on interruption: Some value when it completed,
+    /// None when it was interrupted, and the fiber's typed error when it failed.
     let await (fiber: Fiber<'E, 'A>) : Effect<'R, 'E, 'A option> =
         Effect(fun _ _ ->
             task {

@@ -32,49 +32,41 @@ module Queue =
             })
 
     let offer (item: 'A) (queue: Queue<'A>) : Effect<'R, 'E, bool> =
-        Effect(fun _ _ ->
-            task {
-                let written = queue.Channel.Writer.TryWrite(item)
-                return (Ok written: Result<bool, 'E>)
-            })
+        Effect(fun _ _ -> CompletedTasks<'E>.Bool(queue.Channel.Writer.TryWrite(item)))
 
     let put (item: 'A) (queue: Queue<'A>) : Effect<'R, 'E, unit> =
         Effect(fun _ ct ->
-            task {
-                do! queue.Channel.Writer.WriteAsync(item, ct)
-                return (Ok(): Result<unit, 'E>)
-            })
+            // Fast path: room in the queue, so the write completes without waiting.
+            if not ct.IsCancellationRequested && queue.Channel.Writer.TryWrite(item) then
+                CompletedTasks<'E>.Unit
+            else
+                task {
+                    do! queue.Channel.Writer.WriteAsync(item, ct)
+                    return (Ok(): Result<unit, 'E>)
+                })
 
     let take (queue: Queue<'A>) : Effect<'R, 'E, 'A> =
         Effect(fun _ ct ->
-            task {
-                let! item = queue.Channel.Reader.ReadAsync(ct)
-                return (Ok item: Result<'A, 'E>)
-            })
+            // Fast path: an item is already there, so the read completes without waiting.
+            match (if ct.IsCancellationRequested then (false, Unchecked.defaultof<'A>) else queue.Channel.Reader.TryRead()) with
+            | true, item -> Task.FromResult(Ok item)
+            | false, _ ->
+                task {
+                    let! item = queue.Channel.Reader.ReadAsync(ct)
+                    return (Ok item: Result<'A, 'E>)
+                })
 
     let poll (queue: Queue<'A>) : Effect<'R, 'E, 'A option> =
         Effect(fun _ _ ->
-            task {
-                match queue.Channel.Reader.TryRead() with
-                | true, item -> return (Ok(Some item): Result<'A option, 'E>)
-                | false, _ -> return (Ok None: Result<'A option, 'E>)
-            })
+            match queue.Channel.Reader.TryRead() with
+            | true, item -> Task.FromResult(Ok(Some item))
+            | false, _ -> Task.FromResult(Ok None))
 
     let size (queue: Queue<'A>) : Effect<'R, 'E, int> =
-        Effect(fun _ _ ->
-            task {
-                return (Ok(queue.Channel.Reader.Count): Result<int, 'E>)
-            })
+        Effect(fun _ _ -> Task.FromResult(Ok queue.Channel.Reader.Count))
 
     let isEmpty (queue: Queue<'A>) : Effect<'R, 'E, bool> =
-        Effect(fun _ _ ->
-            task {
-                return (Ok(queue.Channel.Reader.Count = 0): Result<bool, 'E>)
-            })
+        Effect(fun _ _ -> CompletedTasks<'E>.Bool(queue.Channel.Reader.Count = 0))
 
     let isFull (queue: Queue<'A>) : Effect<'R, 'E, bool> =
-        Effect(fun _ _ ->
-            task {
-                let count = queue.Channel.Reader.Count
-                return (Ok(count >= queue.Capacity): Result<bool, 'E>)
-            })
+        Effect(fun _ _ -> CompletedTasks<'E>.Bool(queue.Channel.Reader.Count >= queue.Capacity))

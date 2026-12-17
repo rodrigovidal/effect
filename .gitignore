@@ -7,3 +7,4 @@ coverage/
 *.suo
 .vs/
 .vscode/
+BenchmarkDotNet.Artifacts/

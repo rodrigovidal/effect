@@ -21,7 +21,7 @@ type EffectOverheadBenchmarks() =
         |> Effect.run ()).Result
 
     [<Benchmark(Description = "Raw 10-step Task chain")>]
-    member _.RawTaskChain() =
+    member _.RawTaskChain() : Result<int, string> =
         task {
             let mutable x = 0
             x <- x + 1
@@ -39,7 +39,7 @@ type EffectOverheadBenchmarks() =
         |> fun t -> t.Result
 
     [<Benchmark(Description = "Effect CE 10-step bind chain")>]
-    member _.EffectCEChain() =
+    member _.EffectCEChain() : Result<int, string> =
         effect {
             let! a = Effect.succeed 1
             let! b = Effect.succeed (a + 1)
@@ -57,7 +57,7 @@ type EffectOverheadBenchmarks() =
         |> fun t -> t.Result
 
     [<Benchmark(Description = "Raw Task with env passing")>]
-    member _.RawTaskWithEnv() =
+    member _.RawTaskWithEnv() : Result<int, string> =
         let env = "test-env"
         task {
             let x = env.Length
@@ -66,7 +66,7 @@ type EffectOverheadBenchmarks() =
         |> fun t -> t.Result
 
     [<Benchmark(Description = "Effect with env access")>]
-    member _.EffectWithEnv() =
+    member _.EffectWithEnv() : Result<int, string> =
         effect {
             let! env = Effect.env<string, string>
             return env.Length
@@ -79,7 +79,7 @@ type EffectOverheadBenchmarks() =
 type ConcurrencyBenchmarks() =
 
     [<Benchmark(Baseline = true, Description = "Raw lock + mutable")>]
-    member _.RawLockMutable() =
+    member _.RawLockMutable() : int =
         let lockObj = obj ()
         let mutable value = 0
         for _ in 1..100 do
@@ -98,7 +98,7 @@ type ConcurrencyBenchmarks() =
         (Effect.run () program).Result
 
     [<Benchmark(Description = "Raw Channel put/take 100x")>]
-    member _.RawChannel() =
+    member _.RawChannel() : int =
         let ch = Threading.Channels.Channel.CreateBounded<int>(10)
         task {
             for i in 1..100 do
@@ -110,7 +110,7 @@ type ConcurrencyBenchmarks() =
         |> fun t -> t.Result
 
     [<Benchmark(Description = "Queue put/take 100x")>]
-    member _.QueuePutTake() =
+    member _.QueuePutTake() : Result<int, string> =
         let program =
             effect {
                 let! q = Queue.bounded<unit, string, int> 10
@@ -155,7 +155,10 @@ type ErrorHandlingBenchmarks() =
 
 [<EntryPoint>]
 let main args =
-    BenchmarkRunner.Run<EffectOverheadBenchmarks>() |> ignore
-    BenchmarkRunner.Run<ConcurrencyBenchmarks>() |> ignore
-    BenchmarkRunner.Run<ErrorHandlingBenchmarks>() |> ignore
+    // Pass --filter '*Overhead*' (or any BenchmarkDotNet argument) to run a subset.
+    BenchmarkSwitcher
+        .FromTypes([| typeof<EffectOverheadBenchmarks>; typeof<ConcurrencyBenchmarks>; typeof<ErrorHandlingBenchmarks> |])
+        .Run(args)
+    |> ignore
+
     0

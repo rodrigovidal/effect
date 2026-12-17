@@ -16,7 +16,7 @@ let getUser (id: int) : Effect<IAppEnv, AppError, User> =
 An `Effect<'R, 'E, 'A>` is a lazy description of a program that:
 
 - **Requires** an environment `'R` (dependency injection)
-- **Can fail** with a typed error `'E` (no hidden exceptions)
+- **Can fail** with a typed error `'E` (expected failures are values, not exceptions)
 - **Produces** a value `'A`
 
 Effects are composed with computation expressions, chained with combinators, and executed at the edge of your application.
@@ -68,6 +68,30 @@ let safe =
         | NotFound -> Effect.succeed "default"
         | other -> Effect.fail other)
 ```
+
+#### Error model: typed errors, defects, cancellation
+
+There are three ways an effect can end without a value, and each one has its own channel:
+
+| What happened | How it surfaces | Handle with |
+|---|---|---|
+| An expected failure (`NotFound`, `Unauthorized`, ...) | `Error 'E` in the `Result` | `catchAll`, `mapError`, `orElse`, retries |
+| An unexpected exception (a bug, a *defect*) | Faulted `Task`: the exception propagates out of `Effect.run` | `try ... with` inside `effect { }`, or at the edge |
+| Cancellation, or an interrupted fiber | `OperationCanceledException` | `Fiber.await` (interruption as `None`), or at the edge |
+
+Code you don't control throws. Turn its exceptions into typed errors where you call it:
+
+```fsharp
+let fetchProfile (url: string) : Effect<unit, AppError, string> =
+    Effect.tryCatchTask
+        (fun () -> httpClient.GetStringAsync url)
+        (fun ex -> NetworkError ex.Message)
+
+let parsePort (text: string) : Effect<unit, AppError, int> =
+    Effect.tryCatch (fun () -> int text) (fun _ -> InvalidConfig "port")
+```
+
+`tryCatchTask` doesn't turn the cancellation of the effect's own token into an error: that still propagates.
 
 ### Retry with schedules
 
@@ -251,9 +275,12 @@ let! result = resultTask    // Ok "done"
 | `provide` | Eliminate environment |
 | `orElse` | Fallback on error |
 | `tap` / `tapError` | Side effects without changing value |
-| `forEach` / `collectAll` | Traverse lists |
+| `forEach` / `collectAll` | Traverse lists in order, stopping at the first error |
 | `sleep` / `sleepTimeSpan` | Cancellation-aware delay |
-| `fromTask` / `fromTaskFn` | Wrap Tasks (eager / lazy) |
+| `fromTaskFn` / `fromTaskResultFn` | Wrap a Task, started again on every run |
+| `fromTaskResult` | Wrap a `Task<Result>` that is already running (use inside `effect { }`) |
+| `tryCatch` / `tryCatchTask` | Turn exceptions from a function or Task into typed errors |
+| `fromTask` | *Obsolete*: wraps a Task that is already running; use `fromTaskFn` |
 | `isCancelled` | Check cancellation status |
 | `run` / `runWithCancellation` | Execute at the edge |
 

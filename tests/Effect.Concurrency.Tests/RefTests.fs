@@ -136,3 +136,47 @@ let ``ref implements IDisposable`` () =
         let! result = Effect.run () program
         Assert.Equal(Ok true, result)
     }
+
+[<Fact>]
+let ``updates from many fibers on the thread pool are atomic`` () =
+    task {
+        let fibers = 8
+        let perFiber = 10_000
+
+        let program: Effect<unit, RefError, int> =
+            effect {
+                let! ref = Ref.make 0
+
+                let increment =
+                    effect {
+                        for _ in 1..perFiber do
+                            do! Ref.update (fun x -> x + 1) ref
+                    }
+
+                let! running = Effect.collectAll [ for _ in 1..fibers -> EffectConcurrency.forkEffect increment ]
+                let! _ = Effect.forEach running Fiber.join
+                return! Ref.get ref
+            }
+
+        let! result = Effect.run () program
+        Assert.Equal(Ok(fibers * perFiber), result)
+    }
+
+[<Fact>]
+let ``an update function that touches the same Ref fails instead of losing the nested write`` () =
+    task {
+        let! made = Ref.make 0 |> Effect.run ()
+        let r = match made with Ok r -> r | Error (e: RefError) -> failwithf "%A" e
+
+        let reentrant =
+            Ref.update (fun x ->
+                (Ref.set 99 r |> Effect.run ()).Result |> ignore
+                x + 1) r
+
+        // The nested access is the one rejected; the outer update then fails with it.
+        let! ex = Assert.ThrowsAnyAsync<exn>(fun () -> Effect.run () reentrant :> Task)
+        Assert.Contains("same Ref", ex.ToString())
+
+        let! value = Ref.get r |> Effect.run ()
+        Assert.Equal((Ok 0: Result<int, RefError>), value)
+    }

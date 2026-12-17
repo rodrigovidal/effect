@@ -10,30 +10,21 @@ type EffectBuilder() =
 
     member _.Bind(Effect f: Effect<'R, 'E, 'A>, k: 'A -> Effect<'R, 'E, 'B>) : Effect<'R, 'E, 'B> =
         Effect(fun r ct ->
-            task {
-                match! f r ct with
-                | Ok a ->
+            Runtime.bindTask
+                (Runtime.invoke f r ct)
+                (fun a ->
                     let (Effect g) = k a
-                    return! g r ct
-                | Error e -> return Error e
-            })
+                    Runtime.invoke g r ct)
+                Runtime.error)
 
     member _.Zero() : Effect<'R, 'E, unit> = Effect.succeed ()
 
     member _.Delay(f: unit -> Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> =
-        Effect(fun r ct ->
-            task {
-                let (Effect g) = f ()
-                return! g r ct
-            })
+        // The body is built on every run, so a recursive effect { } unfolds one step at a time.
+        Effect(fun r ct -> Runtime.invokeDelayed f r ct)
 
     member _.Combine(Effect f: Effect<'R, 'E, unit>, Effect g: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> =
-        Effect(fun r ct ->
-            task {
-                match! f r ct with
-                | Ok () -> return! g r ct
-                | Error e -> return Error e
-            })
+        Effect(fun r ct -> Runtime.bindTask (Runtime.invoke f r ct) (fun () -> Runtime.invoke g r ct) Runtime.error)
 
     member this.TryWith(Effect f: Effect<'R, 'E, 'A>, handler: exn -> Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> =
         Effect(fun r ct ->
@@ -69,7 +60,7 @@ type EffectBuilder() =
                 while error.IsNone && enumerator.MoveNext() do
                     let (Effect f) = body enumerator.Current
 
-                    match! f r ct with
+                    match! Runtime.invoke f r ct with
                     | Ok () -> ()
                     | Error e -> error <- Some e
 
@@ -86,7 +77,7 @@ type EffectBuilder() =
                 while error.IsNone && guard () do
                     let (Effect f) = body
 
-                    match! f r ct with
+                    match! Runtime.invoke f r ct with
                     | Ok () -> ()
                     | Error e -> error <- Some e
 

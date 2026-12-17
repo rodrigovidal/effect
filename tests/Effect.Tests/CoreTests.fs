@@ -1,5 +1,8 @@
 module Eff.Tests.CoreTests
 
+// fromTask is obsolete; its test is kept to cover the eager behaviour until it is removed.
+#nowarn "44"
+
 open System.Threading.Tasks
 open Xunit
 open Eff
@@ -166,7 +169,7 @@ let ``zip short-circuits on second error`` () =
     }
 
 [<Fact>]
-let ``fromTask wraps a Task value`` () =
+let ``fromTask wraps a Task value (obsolete)`` () =
     task {
         let! result =
             Effect.fromTask (Task.FromResult 42)

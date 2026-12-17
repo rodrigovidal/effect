@@ -6,9 +6,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 dotnet build                    # Build all projects
-dotnet test                     # Run all 235 tests across 4 test projects
+dotnet test                     # Run all tests across 4 test projects
 dotnet test --filter "FullyQualifiedName~CoreTests"  # Run a single test file
 dotnet pack --configuration Release --output ./nupkgs  # Create NuGet packages
+```
+
+Benchmarks (always Release, otherwise BenchmarkDotNet measures a Debug build):
+```bash
+dotnet run -c Release --project benchmarks/Effect.Benchmarks
 ```
 
 Run examples:
@@ -49,7 +54,9 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 
 - **Task-based, not Async**: All async uses `Task<_>` for .NET interop.
 - **CancellationToken flows everywhere**: Threaded through the Effect type, used by sleep/queue/deferred/fibers.
-- **Errors are typed, never thrown**: All failures go through `Result<'A, 'E>`. No hidden exceptions.
+- **Three error channels**: expected failures are typed values (`Error 'E` in the `Result`); unexpected exceptions are defects and propagate as a faulted `Task`; cancellation and fiber interruption propagate as `OperationCanceledException`. `Effect.tryCatch` / `Effect.tryCatchTask` turn exceptions into typed errors. Don't catch exceptions into `'E` silently inside combinators.
+- **Stack-safe, allocation-light runtime** (`Runtime` module in Core.fs): every combinator runs inner effects through `Runtime.invoke`, which turns synchronous throws into faulted tasks and hops to a fresh thread-pool stack when `RuntimeHelpers.TryEnsureSufficientExecutionStack()` fails. `Runtime.bindTask` continues already-completed tasks without a `task { }` state machine. New combinators should use both instead of `task { match! f r ct ... }`.
+- **`Effect` is a struct single-case union**, so wrapping a function costs no extra allocation (about 20% faster on bind chains, Ref and Queue). Because that makes the packages binary-coupled, `src/Directory.Build.targets` pins every inter-package NuGet dependency to the exact version (`[x]`): the four packages are always released and upgraded together.
 - **Queue wraps Channel<T>**: `System.Threading.Channels` under the hood for performance.
 - **Push-based Stream**: `Stream<'R,'E,'A>` uses an emit callback for natural backpressure.
 - **Opaque concurrent types**: `Ref`, `Deferred`, `Queue` are classes with private state to prevent bypassing thread-safety.
