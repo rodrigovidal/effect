@@ -12,6 +12,7 @@
     <Compile Include="CombinatorTests.fs" />
     <Compile Include="ScheduleTests.fs" />
     <Compile Include="SafetyTests.fs" />
+    <Compile Include="ResourceTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

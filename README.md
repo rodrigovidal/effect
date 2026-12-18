@@ -93,6 +93,18 @@ let parsePort (text: string) : Effect<unit, AppError, int> =
 
 `tryCatchTask` doesn't turn the cancellation of the effect's own token into an error: that still propagates.
 
+### Resources
+
+```fsharp
+let report =
+    Effect.acquireUseRelease
+        (openConnection connectionString)        // acquire
+        (fun conn -> runQuery conn "select ...") // use
+        (fun conn -> closeConnection conn)       // release: always runs, even on cancellation
+```
+
+`Effect.ensuring cleanup eff` runs `cleanup` after `eff` however it ends.
+
 ### Retry with schedules
 
 ```fsharp
@@ -289,6 +301,7 @@ let! result = resultTask    // Ok "done"
 | `sleep` / `sleepTimeSpan` | Cancellation-aware delay |
 | `fromTask` / `fromTaskResult` | Wrap a function returning a Task; it is called again on every run |
 | `tryCatch` / `tryCatchTask` | Turn exceptions from a function or Task into typed errors |
+| `acquireUseRelease` / `ensuring` | Release a resource or run cleanup on success, error, defect and cancellation |
 | `isCancelled` | Check cancellation status |
 | `run` / `runWithCancellation` | Execute at the edge |
 

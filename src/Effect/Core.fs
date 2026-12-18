@@ -2,6 +2,7 @@ namespace Eff
 
 open System
 open System.Runtime.CompilerServices
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 
@@ -211,6 +212,56 @@ module Effect =
                 (fun e ->
                     f e
                     Runtime.error e))
+
+    /// Runs eff, then always runs finalizer: after a success, a typed error, a defect or
+    /// cancellation. The finalizer gets a token that is not cancelled, so cleanup runs to the end.
+    /// The outcome of eff wins over a failing finalizer, except that a finalizer error replaces a
+    /// success, and when both throw the result is an AggregateException holding both exceptions.
+    let ensuring (finalizer: Effect<'R, 'E, unit>) (Effect f) : Effect<'R, 'E, 'A> =
+        let (Effect fin) = finalizer
+
+        Effect(fun r ct ->
+            task {
+                let! outcome =
+                    task {
+                        try
+                            let! result = Runtime.invoke f r ct
+                            return Choice1Of2 result
+                        with ex ->
+                            return Choice2Of2 ex
+                    }
+
+                let! finalized =
+                    task {
+                        try
+                            let! result = Runtime.invoke fin r CancellationToken.None
+                            return Choice1Of2 result
+                        with ex ->
+                            return Choice2Of2 ex
+                    }
+
+                match outcome, finalized with
+                | Choice1Of2(Ok a), Choice1Of2(Ok()) -> return Ok a
+                | Choice1Of2(Ok _), Choice1Of2(Error e) -> return Error e
+                | Choice1Of2(Error e), Choice1Of2 _ -> return Error e
+                | Choice2Of2 ex, Choice1Of2 _
+                | Choice1Of2 _, Choice2Of2 ex ->
+                    ExceptionDispatchInfo.Capture(ex).Throw()
+                    return Unchecked.defaultof<_>
+                | Choice2Of2 ex, Choice2Of2 finEx -> return raise (AggregateException(ex, finEx))
+            })
+
+    /// Acquires a resource, uses it, and always releases it, even when the use fails, throws or is
+    /// cancelled. If acquire fails, nothing is used or released. Release follows the rules of ensuring.
+    let acquireUseRelease
+        (acquire: Effect<'R, 'E, 'A>)
+        (useResource: 'A -> Effect<'R, 'E, 'B>)
+        (release: 'A -> Effect<'R, 'E, unit>)
+        : Effect<'R, 'E, 'B> =
+        acquire
+        |> flatMap (fun resource ->
+            let usage = Effect(fun r ct -> let (Effect u) = useResource resource in u r ct)
+            usage |> ensuring (release resource))
 
     let ignore (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, unit> =
         eff |> map (fun _ -> ())
