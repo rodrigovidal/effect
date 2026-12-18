@@ -309,7 +309,9 @@ let! result = resultTask    // Ok "done"
 
 ### Schedule module
 
-`once`, `recurs`, `spaced`, `spacedN`, `exponential`, `exponentialN`, `maxRetries`, `jitter`
+`once`, `recurs`, `spaced`, `spacedN`, `exponential`, `exponentialN`, `maxRetries`, `maxDelay`, `jitter`
+
+Delays are capped at `Schedule.longestDelay` (about 49 days, the most `Task.Delay` accepts), so an unbounded `exponential` never overflows. Use `maxDelay` for a smaller cap.
 
 ### Layer module
 

@@ -76,6 +76,7 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 - Forked fibers are children: `fork`/`forkEffect` link the fiber's token to the parent's, so cancelling the parent interrupts them. `forkDaemon` is the detached variant.
 - Data structures: `Ref.make`, `Queue.bounded`, `Deferred.await`, `Stream.fromList`
 - Platform: `Http.fromHttpClient`, `FileSystem.live`, `Console.testConsole`
+- Platform service interfaces (`IHttpClient`, `IFileSystem`, `IConsole`) have methods generic in `'R`, so they bind inside an `effect { }` with any environment. Cancellation of the caller's token always propagates; only a real `HttpClient` timeout becomes `HttpError.Timeout`.
 
 ## CI/CD
 

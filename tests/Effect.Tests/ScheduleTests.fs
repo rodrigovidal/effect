@@ -320,3 +320,33 @@ let ``repeat with spaced delay actually waits`` () =
         Assert.Equal(Ok 3, result)
         Assert.True(sw.ElapsedMilliseconds >= 50L)
     }
+
+/// S1: an exponential schedule must not crash after many attempts
+[<Fact>]
+let ``exponential schedule keeps working after many attempts`` () =
+    let schedule: Schedule<string> = Schedule.exponential (TimeSpan.FromSeconds 1.0)
+
+    match schedule.Step "err" 60 with
+    | Continue delay -> Assert.True(delay > TimeSpan.Zero)
+    | Done -> failwith "an unbounded exponential schedule should continue"
+
+[<Fact>]
+let ``exponential schedule is capped at the longest delay Task.Delay accepts`` () =
+    let schedule: Schedule<string> = Schedule.exponential (TimeSpan.FromSeconds 1.0)
+
+    match schedule.Step "err" 60 with
+    | Continue delay -> Assert.Equal(Schedule.longestDelay, delay)
+    | Done -> failwith "expected Continue"
+
+[<Fact>]
+let ``maxDelay caps every delay of a schedule`` () =
+    let schedule: Schedule<string> =
+        Schedule.exponential (TimeSpan.FromMilliseconds 100.0) |> Schedule.maxDelay (TimeSpan.FromMilliseconds 300.0)
+
+    let delays =
+        [ for n in 0..4 ->
+              match schedule.Step "err" n with
+              | Continue d -> d.TotalMilliseconds
+              | Done -> -1.0 ]
+
+    Assert.Equal<float list>([ 100.0; 200.0; 300.0; 300.0; 300.0 ], delays)

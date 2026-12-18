@@ -3,11 +3,13 @@ namespace Eff.Platform
 open System
 open Eff
 
+/// Console I/O as effects. Each method works in any environment 'R, so it can be used
+/// directly inside an effect { } that has its own environment.
 type IConsole =
-    abstract ReadLine: unit -> Effect<unit, ConsoleError, string option>
-    abstract WriteLine: string -> Effect<unit, ConsoleError, unit>
-    abstract Write: string -> Effect<unit, ConsoleError, unit>
-    abstract Error: string -> Effect<unit, ConsoleError, unit>
+    abstract ReadLine<'R> : unit -> Effect<'R, ConsoleError, string option>
+    abstract WriteLine<'R> : string -> Effect<'R, ConsoleError, unit>
+    abstract Write<'R> : string -> Effect<'R, ConsoleError, unit>
+    abstract Error<'R> : string -> Effect<'R, ConsoleError, unit>
 
 module Console =
 

@@ -12,6 +12,14 @@ type Schedule<'A> =
 
 module Schedule =
 
+    /// The longest delay Task.Delay accepts (about 49.7 days). Every delay is capped to it.
+    let longestDelay = TimeSpan.FromMilliseconds(float UInt32.MaxValue - 1.0)
+
+    /// Builds a delay from milliseconds that may be huge or infinite, capped at longestDelay.
+    let private cappedMs (ms: float) =
+        if Double.IsNaN ms || ms >= longestDelay.TotalMilliseconds then longestDelay
+        else TimeSpan.FromMilliseconds(max 0.0 ms)
+
     let once<'A> : Schedule<'A> =
         { Step = fun _ n -> if n < 1 then Continue TimeSpan.Zero else Done }
 
@@ -24,16 +32,15 @@ module Schedule =
     let spacedN<'A> (delay: TimeSpan) (times: int) : Schedule<'A> =
         { Step = fun _ n -> if n < times then Continue delay else Done }
 
+    /// Doubles the delay at each step: baseDelay, 2 * baseDelay, 4 * baseDelay, ... capped at
+    /// longestDelay. Use maxDelay for a smaller cap.
     let exponential<'A> (baseDelay: TimeSpan) : Schedule<'A> =
-        { Step = fun _ n ->
-            let ms = baseDelay.TotalMilliseconds * Math.Pow(2.0, float n)
-            Continue(TimeSpan.FromMilliseconds ms) }
+        { Step = fun _ n -> Continue(cappedMs (baseDelay.TotalMilliseconds * Math.Pow(2.0, float n))) }
 
     let exponentialN<'A> (baseDelay: TimeSpan) (times: int) : Schedule<'A> =
         { Step = fun _ n ->
             if n < times then
-                let ms = baseDelay.TotalMilliseconds * Math.Pow(2.0, float n)
-                Continue(TimeSpan.FromMilliseconds ms)
+                Continue(cappedMs (baseDelay.TotalMilliseconds * Math.Pow(2.0, float n)))
             else
                 Done }
 
@@ -47,6 +54,11 @@ module Schedule =
             match schedule.Step a n with
             | Continue delay -> Continue(f delay)
             | Done -> Done }
+
+    /// Caps every delay of the schedule at cap, for example exponential backoff that never waits
+    /// more than 30 seconds.
+    let maxDelay (cap: TimeSpan) (schedule: Schedule<'A>) : Schedule<'A> =
+        map (fun delay -> if delay > cap then cap else delay) schedule
 
     let jitter (maxMs: float) (schedule: Schedule<'A>) : Schedule<'A> =
         schedule |> map (fun delay ->
@@ -73,7 +85,7 @@ module EffectSchedule =
                         match schedule.Step e attempt with
                         | Continue delay ->
                             if delay > TimeSpan.Zero then
-                                do! Task.Delay(delay, ct)
+                                do! Task.Delay(min delay Schedule.longestDelay, ct)
                             attempt <- attempt + 1
                         | Done -> keepGoing <- false
 
@@ -97,7 +109,7 @@ module EffectSchedule =
                     match schedule.Step a attempt with
                     | Continue delay ->
                         if delay > TimeSpan.Zero then
-                            do! Task.Delay(delay, ct)
+                            do! Task.Delay(min delay Schedule.longestDelay, ct)
                         attempt <- attempt + 1
                     | Done -> keepGoing <- false
 
@@ -111,7 +123,7 @@ module EffectSchedule =
                         match schedule.Step a attempt with
                         | Continue delay ->
                             if delay > TimeSpan.Zero then
-                                do! Task.Delay(delay, ct)
+                                do! Task.Delay(min delay Schedule.longestDelay, ct)
                             attempt <- attempt + 1
                         | Done -> keepGoing <- false
 

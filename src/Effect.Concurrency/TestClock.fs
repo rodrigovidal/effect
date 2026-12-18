@@ -5,6 +5,9 @@ open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 
+/// A virtual clock for tests. Sleepers wait until the clock is moved past their wake time with
+/// Advance, AdvanceByMillis or Set. Sleepers are woken synchronously: when Advance returns,
+/// they have already resumed up to their next await.
 type TestClock() =
     let mutable currentTime = DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero)
     let lockObj = obj ()
@@ -13,81 +16,68 @@ type TestClock() =
     let addSleeper (wakeTime: DateTimeOffset) (tcs: TaskCompletionSource<unit>) =
         match sleepers.TryGetValue(wakeTime) with
         | true, list -> list.Add(tcs)
-        | false, _ ->
-            let list = ResizeArray<TaskCompletionSource<unit>>()
-            list.Add(tcs)
-            sleepers.[wakeTime] <- list
+        | false, _ -> sleepers.[wakeTime] <- ResizeArray [ tcs ]
 
-    let wakeSleepers () =
-        let keysToWake =
-            sleepers.Keys
-            |> Seq.takeWhile (fun k -> k <= currentTime)
-            |> Seq.toList
+    let removeSleeper (wakeTime: DateTimeOffset) (tcs: TaskCompletionSource<unit>) =
+        match sleepers.TryGetValue(wakeTime) with
+        | true, list ->
+            list.Remove(tcs) |> ignore
+            if list.Count = 0 then sleepers.Remove(wakeTime) |> ignore
+        | false, _ -> ()
 
-        for key in keysToWake do
-            match sleepers.TryGetValue(key) with
-            | true, list ->
-                for tcs in list do
-                    tcs.TrySetResult(()) |> ignore
-                sleepers.Remove(key) |> ignore
-            | false, _ -> ()
+    /// Removes the sleepers that are due, under the lock. They are woken after the lock is
+    /// released, so a woken sleeper can sleep again without touching a collection in use.
+    let takeDueSleepers () : TaskCompletionSource<unit> list =
+        let due = sleepers.Keys |> Seq.takeWhile (fun k -> k <= currentTime) |> List.ofSeq
 
-    let countSleepers () =
-        let mutable count = 0
-        for kvp in sleepers do
-            count <- count + kvp.Value.Count
-        count
+        [ for key in due do
+              yield! sleepers.[key]
+              sleepers.Remove(key) |> ignore ]
 
-    member _.Now =
-        lock lockObj (fun () -> currentTime)
+    let moveTo (update: DateTimeOffset -> DateTimeOffset) =
+        let due =
+            lock lockObj (fun () ->
+                currentTime <- update currentTime
+                takeDueSleepers ())
+
+        for tcs in due do
+            tcs.TrySetResult(()) |> ignore
+
+    let sleepUntil (wakeTimeFrom: DateTimeOffset -> DateTimeOffset) : Effect<'R, 'E, unit> =
+        Effect(fun _ ct ->
+            task {
+                let tcs = TaskCompletionSource<unit>()
+                let wake = lock lockObj (fun () ->
+                    let wake = wakeTimeFrom currentTime
+                    addSleeper wake tcs
+                    wake)
+
+                // A cancelled sleep is forgotten, so it doesn't count as pending any more.
+                use _ =
+                    ct.Register(fun () ->
+                        lock lockObj (fun () -> removeSleeper wake tcs)
+                        tcs.TrySetCanceled(ct) |> ignore)
+
+                do! tcs.Task
+                return (Ok(): Result<unit, 'E>)
+            })
+
+    member _.Now = lock lockObj (fun () -> currentTime)
 
     member _.Sleep(ms: int) : Effect<'R, 'E, unit> =
-        Effect(fun _ ct ->
-            task {
-                let tcs = TaskCompletionSource<unit>()
-
-                lock lockObj (fun () ->
-                    let wake = currentTime.AddMilliseconds(float ms)
-                    addSleeper wake tcs)
-
-                use _ = ct.Register(fun () -> tcs.TrySetCanceled() |> ignore)
-
-                do! tcs.Task
-                return (Ok(): Result<unit, 'E>)
-            })
+        sleepUntil (fun now -> now.AddMilliseconds(float ms))
 
     member _.SleepTimeSpan(duration: TimeSpan) : Effect<'R, 'E, unit> =
-        Effect(fun _ ct ->
-            task {
-                let tcs = TaskCompletionSource<unit>()
+        sleepUntil (fun now -> now.Add(duration))
 
-                lock lockObj (fun () ->
-                    let wake = currentTime.Add(duration)
-                    addSleeper wake tcs)
+    member _.Advance(duration: TimeSpan) = moveTo (fun now -> now.Add(duration))
 
-                use _ = ct.Register(fun () -> tcs.TrySetCanceled() |> ignore)
+    member _.AdvanceByMillis(ms: int) = moveTo (fun now -> now.AddMilliseconds(float ms))
 
-                do! tcs.Task
-                return (Ok(): Result<unit, 'E>)
-            })
-
-    member _.Advance(duration: TimeSpan) =
-        lock lockObj (fun () ->
-            currentTime <- currentTime.Add(duration)
-            wakeSleepers ())
-
-    member _.AdvanceByMillis(ms: int) =
-        lock lockObj (fun () ->
-            currentTime <- currentTime.AddMilliseconds(float ms)
-            wakeSleepers ())
-
-    member _.Set(time: DateTimeOffset) =
-        lock lockObj (fun () ->
-            currentTime <- time
-            wakeSleepers ())
+    member _.Set(time: DateTimeOffset) = moveTo (fun _ -> time)
 
     member _.PendingSleepCount =
-        lock lockObj (fun () -> countSleepers ())
+        lock lockObj (fun () -> sleepers.Values |> Seq.sumBy (fun list -> list.Count))
 
     member this.WaitForSleepers(count: int, ?timeout: int) : Task<bool> =
         let timeoutMs = defaultArg timeout 1000
@@ -95,8 +85,7 @@ type TestClock() =
         task {
             let sw = Diagnostics.Stopwatch.StartNew()
 
-            while this.PendingSleepCount < count
-                  && sw.ElapsedMilliseconds < int64 timeoutMs do
+            while this.PendingSleepCount < count && sw.ElapsedMilliseconds < int64 timeoutMs do
                 do! Task.Delay(1)
 
             return this.PendingSleepCount >= count

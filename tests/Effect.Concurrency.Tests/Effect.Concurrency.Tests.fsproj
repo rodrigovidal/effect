@@ -15,6 +15,7 @@
     <Compile Include="StreamTests.fs" />
     <Compile Include="StreamSafetyTests.fs" />
     <Compile Include="TestClockTests.fs" />
+    <Compile Include="ReviewTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

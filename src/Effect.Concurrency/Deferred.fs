@@ -10,7 +10,9 @@ type DeferredState<'E, 'A> =
 type Deferred<'E, 'A> private (source: TaskCompletionSource<Result<'A, 'E>>) =
 
     static member internal Create() =
-        Deferred(TaskCompletionSource<Result<'A, 'E>>())
+        // Waiters resume on the thread pool, not inline on the thread that completes the
+        // Deferred: succeed/fail return right away instead of running the waiters' code.
+        Deferred(TaskCompletionSource<Result<'A, 'E>>(TaskCreationOptions.RunContinuationsAsynchronously))
 
     member internal _.Source = source
 

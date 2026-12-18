@@ -10,6 +10,7 @@
     <Compile Include="FileSystemTests.fs" />
     <Compile Include="ConsoleTests.fs" />
     <Compile Include="HttpClientTests.fs" />
+    <Compile Include="PlatformSafetyTests.fs" />
   </ItemGroup>
 
   <ItemGroup>
