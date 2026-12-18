@@ -53,18 +53,21 @@ let ``R2 zipPar fails fast when the second effect fails`` () =
         Assert.True(sw.ElapsedMilliseconds < 1000, $"zipPar took {sw.ElapsedMilliseconds}ms")
       })
 
-/// zipPar runs synchronous effects one after the other on the caller's thread.
+/// zipPar ran synchronous effects one after the other on the caller's thread. Each effect here
+/// blocks until the other has started; run one after the other, the first would block in vain.
 [<Fact>]
 let ``R3 zipPar runs blocking effects in parallel`` () =
     guard (fun () ->
       task {
+        use barrier = new Barrier(2)
+
         let blocking: Effect<unit, RE, int> =
             Effect(fun _ _ ->
-                Thread.Sleep 500
-                Task.FromResult(Ok 1))
-        let sw = Stopwatch.StartNew()
-        let! _ = EffectConcurrency.zipPar blocking blocking |> Effect.run ()
-        Assert.True(sw.ElapsedMilliseconds < 900, $"zipPar took {sw.ElapsedMilliseconds}ms")
+                let met = barrier.SignalAndWait(TimeSpan.FromSeconds 8.0)
+                Task.FromResult(Ok(if met then 1 else 0)))
+
+        let! r = EffectConcurrency.zipPar blocking blocking |> Effect.run ()
+        Assert.Equal(Ok(1, 1), r)
       })
 
 /// supervised: a child defect aborts the wait loop, so later children are still running

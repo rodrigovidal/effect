@@ -129,35 +129,30 @@ let ``fiber status is Interrupted after interrupt`` () =
 [<Fact>]
 let ``zipPar runs effects in parallel`` () =
     task {
-        let sw = System.Diagnostics.Stopwatch.StartNew()
+        // Each effect waits for the other one to have started: run one after the other, the first
+        // would wait in vain. No timing involved, so a busy CI machine can't make it flaky.
+        let started1 = TaskCompletionSource()
+        let started2 = TaskCompletionSource()
 
         let eff1: Effect<unit, FiberError, string> =
             Effect(fun () _ ->
                 task {
-                    do! Task.Delay(80)
+                    started1.TrySetResult()
+                    do! started2.Task.WaitAsync(TimeSpan.FromSeconds 10.0)
                     return (Ok "a": Result<string, FiberError>)
                 })
 
         let eff2: Effect<unit, FiberError, int> =
             Effect(fun () _ ->
                 task {
-                    do! Task.Delay(80)
+                    started2.TrySetResult()
+                    do! started1.Task.WaitAsync(TimeSpan.FromSeconds 10.0)
                     return (Ok 1: Result<int, FiberError>)
                 })
 
-        let! result =
-            EffectConcurrency.zipPar eff1 eff2
-            |> Effect.run ()
+        let! result = EffectConcurrency.zipPar eff1 eff2 |> Effect.run ()
 
-        let elapsed = sw.ElapsedMilliseconds
-
-        match result with
-        | Ok(a, b) ->
-            Assert.Equal("a", a)
-            Assert.Equal(1, b)
-            // Both run in parallel so total should be ~80ms not ~160ms
-            Assert.True(elapsed < 150L, $"Expected parallel execution, but took {elapsed}ms")
-        | Error e -> failwith $"Expected Ok, got Error: {e}"
+        Assert.Equal(Ok("a", 1), result)
     }
 
 [<Fact>]
