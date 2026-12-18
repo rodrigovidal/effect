@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 dotnet build                    # Build all projects
-dotnet test                     # Run all tests across 4 test projects
+dotnet test                     # Run all tests across 4 test projects (a few seconds)
 dotnet test --filter "FullyQualifiedName~CoreTests"  # Run a single test file
 dotnet pack --configuration Release --output ./nupkgs  # Create NuGet packages
 ```

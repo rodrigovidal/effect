@@ -249,8 +249,8 @@ let ``queue remains consistent after cancellation during take`` () =
             let! _ = Effect.runWithCancellation () cts.Token takeAndSleep
             ()
         with
+        // Also covers TaskCanceledException, which derives from it.
         | :? System.OperationCanceledException -> ()
-        | :? System.Threading.Tasks.TaskCanceledException -> ()
 
         // Queue should still be usable
         let! result =

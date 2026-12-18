@@ -64,9 +64,9 @@ let ``fork runs effect concurrently`` () =
 let ``interrupt signals cancellation to fiber`` () =
     task {
         let longRunning: Effect<unit, FiberError, int> =
-            Effect(fun () _ ->
+            Effect(fun () ct ->
                 task {
-                    do! Task.Delay(5000)
+                    do! Task.Delay(5000, ct)
                     return (Ok 99: Result<int, FiberError>)
                 })
 
@@ -230,11 +230,13 @@ let ``timeout returns Some when effect completes in time`` () =
 let ``timeout returns None when effect exceeds duration`` () =
     task {
         let slow: Effect<unit, FiberError, int> =
-            Effect(fun () _ ->
+            Effect(fun () ct ->
                 task {
-                    do! Task.Delay(5000)
+                    do! Task.Delay(5000, ct)
                     return (Ok 42: Result<int, FiberError>)
                 })
+
+        let sw = Diagnostics.Stopwatch.StartNew()
 
         let! result =
             slow
@@ -242,20 +244,23 @@ let ``timeout returns None when effect exceeds duration`` () =
             |> Effect.run ()
 
         Assert.Equal(Ok None, result)
+        Assert.True(sw.ElapsedMilliseconds < 2000, $"timeout took {sw.ElapsedMilliseconds}ms")
     }
 
 [<Fact>]
 let ``supervised completes parent and signals cancellation to children`` () =
     task {
-        let childCts = new CancellationTokenSource()
-        let mutable childStarted = false
+        let mutable childCancelled = false
 
         let child: Effect<unit, FiberError, int> =
-            Effect(fun () _ ->
+            Effect(fun () ct ->
                 task {
-                    childStarted <- true
-                    do! Task.Delay(5000, childCts.Token)
-                    return (Ok 1: Result<int, FiberError>)
+                    try
+                        do! Task.Delay(5000, ct)
+                        return (Ok 1: Result<int, FiberError>)
+                    with :? OperationCanceledException ->
+                        childCancelled <- true
+                        return raise (OperationCanceledException ct)
                 })
 
         let parent: Effect<unit, FiberError, string> =
@@ -271,15 +276,16 @@ let ``supervised completes parent and signals cancellation to children`` () =
             |> Effect.run ()
 
         Assert.Equal(Ok "done", result)
+        Assert.True(childCancelled, "the child was not cancelled when the parent completed")
     }
 
 [<Fact>]
 let ``supervised returns error when parent fails`` () =
     task {
         let child: Effect<unit, FiberError, int> =
-            Effect(fun () _ ->
+            Effect(fun () ct ->
                 task {
-                    do! Task.Delay(5000)
+                    do! Task.Delay(5000, ct)
                     return (Ok 1: Result<int, FiberError>)
                 })
 
@@ -840,7 +846,7 @@ let private cancelParentAndWatchChild forkWith =
             ()
         with :? OperationCanceledException -> ()
 
-        let! winner = Task.WhenAny(childCancelled.Task, Task.Delay 1000)
+        let! winner = Task.WhenAny(childCancelled.Task, Task.Delay 300)
         return winner = (childCancelled.Task :> Task)
     }
 
