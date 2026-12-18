@@ -33,10 +33,13 @@ type private MemoKey =
     override this.GetHashCode() =
         HashCode.Combine(RuntimeHelpers.GetHashCode this.Layer, (if isNull this.Input then 0 else this.Input.GetHashCode()))
 
-/// The layers built so far by one call to Layer.build / buildAndRun.
+/// The layers built so far by one call to Layer.build / buildAndRun (or one Layer.fresh). Closed
+/// once that build has finished: work it started in the background, which still sees it through
+/// its execution context, then builds new instances instead of getting already-released ones.
 [<AllowNullLiteral>]
 type private MemoMap() =
     member val Entries = ConcurrentDictionary<MemoKey, MemoEntry>()
+    member val Closed = false with get, set
 
 module Layer =
 
@@ -48,11 +51,16 @@ module Layer =
 
     let private noRelease () = Task.FromResult(())
 
+    /// Calls f, moving to a fresh thread-pool stack when the current one is nearly exhausted:
+    /// building or releasing a deep layer graph recurses once per layer.
+    let private onSafeStack (f: unit -> Task<'T>) : Task<'T> =
+        if RuntimeHelpers.TryEnsureSufficientExecutionStack() then f () else Task.Run<'T>(fun () -> f ())
+
     /// Runs f, capturing a synchronous or asynchronous exception as a value.
     let private attempt (f: unit -> Task<'T>) : Task<Choice<'T, exn>> =
         task {
             try
-                let! value = f ()
+                let! value = onSafeStack f
                 return Choice1Of2 value
             with ex ->
                 return Choice2Of2 ex
@@ -107,13 +115,15 @@ module Layer =
     /// Calls a layer's Build, turning a synchronous throw into a faulted (or cancelled) Task.
     let private startBuild (layer: Layer<'RIn, 'E, 'ROut>) (rIn: 'RIn) (ct: CancellationToken) =
         try
-            layer.Build rIn ct
+            onSafeStack (fun () -> layer.Build rIn ct)
         with
         | :? OperationCanceledException as oce -> Task.FromCanceled<_>(if oce.CancellationToken.IsCancellationRequested then oce.CancellationToken else CancellationToken(true))
         | ex -> Task.FromException<_>(ex)
 
     /// Builds a layer inside the current build: a layer already built in this build (same value,
     /// same input) is shared instead of being built again, and is released once, by its first user.
+    /// Only live instances are shared: a failed build, or an instance once released, is forgotten,
+    /// so building it again (a retry) really builds it again.
     let private buildShared
         (layer: Layer<'RIn, 'E, 'ROut>)
         (rIn: 'RIn)
@@ -122,31 +132,56 @@ module Layer =
         let memo = currentBuild.Value
         let mutable marker = null
 
-        if isNull memo || freshLayers.TryGetValue(layer, &marker) then
+        if isNull memo || memo.Closed || freshLayers.TryGetValue(layer, &marker) then
             startBuild layer rIn ct
         else
             let key = { Layer = box layer; Input = box rIn }
             let entry = memo.Entries.GetOrAdd(key, fun _ -> MemoEntry(fun () -> box (startBuild layer rIn ct)))
+            let forget () = memo.Entries.TryRemove(KeyValuePair(key, entry)) |> ignore
 
             task {
-                match! (entry.Built :?> Task<Result<'ROut * (unit -> Task<unit>), 'E>>) with
-                | Ok(rOut, release) -> return Ok(rOut, (if entry.ClaimRelease() then release else noRelease))
-                | Error e -> return Error e
+                match! attempt (fun () -> entry.Built :?> Task<Result<'ROut * (unit -> Task<unit>), 'E>>) with
+                | Choice1Of2(Ok(rOut, release)) ->
+                    if entry.ClaimRelease() then
+                        return Ok(rOut, (fun () -> forget (); release ()))
+                    else
+                        return Ok(rOut, noRelease)
+                | Choice1Of2(Error e) ->
+                    forget ()
+                    return Error e
+                | Choice2Of2 ex ->
+                    forget ()
+                    return rethrow ex
             }
 
-    /// Runs a top-level build with its own memo map.
+    /// Runs a build with its own memo map, closed once the build has finished.
     let private inNewBuild (run: unit -> Task<'T>) : Task<'T> =
         let previous = currentBuild.Value
-        currentBuild.Value <- MemoMap()
+        let memo = MemoMap()
+        currentBuild.Value <- memo
 
         try
-            run ()
+            let built =
+                try
+                    run ()
+                with ex ->
+                    Task.FromException<'T>(ex)
+
+            built.ContinueWith(
+                (fun (_: Task<'T>) -> memo.Closed <- true),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default)
+            |> ignore
+
+            built
         finally
             currentBuild.Value <- previous
 
-    /// Marks a layer as never shared: every use builds a new instance.
+    /// Marks a layer as never shared: every use builds a new instance of it and of everything it
+    /// is made of, with its own memo map, as in ZIO and Effect-TS.
     let fresh (layer: Layer<'RIn, 'E, 'ROut>) : Layer<'RIn, 'E, 'ROut> =
-        let copy = { Build = layer.Build }
+        let copy = { Build = fun rIn ct -> inNewBuild (fun () -> startBuild layer rIn ct) }
         freshLayers.AddOrUpdate(copy, null)
         copy
 

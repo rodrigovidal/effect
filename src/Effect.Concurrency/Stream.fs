@@ -537,6 +537,8 @@ module Stream =
     /// Runs every stream at the same time, emitting their items as they come, one at a time.
     /// The first stream to fail (typed error or defect) cancels the others; when the consumer
     /// stops, all of them are cancelled. Every stream has ended before mergeAll returns.
+    /// Items are handed to the consumer one at a time, so a consumer that waits, while handling an
+    /// item, for something another merged stream only produces after emitting, deadlocks.
     let mergeAll (streams: Stream<'R, 'E, 'A> list) : Stream<'R, 'E, 'A> =
         match streams with
         | [] -> empty

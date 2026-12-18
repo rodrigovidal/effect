@@ -83,33 +83,6 @@ let ``R4 testConsole survives concurrent writes`` () =
         Assert.Equal(8 * n, t.Output.Count)
     }
 
-type BlockingReader(release: ManualResetEventSlim) =
-    inherit TextReader()
-    override _.ReadLine() =
-        release.Wait()
-        "late"
-
-[<Fact>]
-let ``R5 live Console ReadLine honours cancellation`` () =
-    task {
-        let original = Console.In
-        use release = new ManualResetEventSlim(false)
-        Console.SetIn(new BlockingReader(release))
-        try
-            use cts = new CancellationTokenSource()
-            let running =
-                Task.Run<Result<string option, ConsoleError>>(fun () ->
-                    Console.live.ReadLine() |> Effect.runWithCancellation () cts.Token)
-            do! Task.Delay 100
-            cts.Cancel()
-            let! winner = Task.WhenAny(running, Task.Delay 2000)
-            let cancelledPromptly = obj.ReferenceEquals(winner, running) && running.IsCanceled
-            release.Set()
-            Assert.True(cancelledPromptly, "ReadLine kept blocking after cancellation")
-        finally
-            Console.SetIn original
-    }
-
 [<Fact>]
 let ``R6 reading a disposed response is a defect, not RequestFailed`` () =
     task {

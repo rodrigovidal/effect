@@ -27,13 +27,14 @@ type internal Cached<'R, 'E> private () =
 /// Internal machinery shared by the combinators and the computation expression.
 module internal Runtime =
 
-    /// Builds a completed Task from an exception, keeping cancellation as a cancelled Task.
+    /// Builds a completed Task from an exception, as an async method would: cancellation becomes
+    /// a cancelled Task that still holds the original exception (its type, message and token).
     let fromException<'T> (ex: exn) : Task<'T> =
         match ex with
-        | :? OperationCanceledException as oce ->
-            let tcs = TaskCompletionSource<'T>()
-            tcs.SetCanceled(oce.CancellationToken)
-            tcs.Task
+        | :? OperationCanceledException ->
+            let mutable builder = AsyncTaskMethodBuilder<'T>.Create()
+            builder.SetException(ex)
+            builder.Task
         | _ -> Task.FromException<'T>(ex)
 
     /// Runs an effect function. Synchronous throws become a faulted Task, and when the current
@@ -89,6 +90,11 @@ module internal Runtime =
                 fromException ex
         else
             slowBind t (fun a -> onOk a) (fun e -> onError e)
+
+    /// Loops over synchronous steps (forEach, for, while, retry) yield the thread this often, so
+    /// a long or endless synchronous loop returns control to its caller and can be cancelled.
+    [<Literal>]
+    let YieldEvery = 1024
 
     let inline ok (a: 'A) : Task<Result<'A, 'E>> = Task.FromResult(Ok a)
 
@@ -282,7 +288,7 @@ module Effect =
         Effect(fun r ct -> Runtime.bindTask (Runtime.invoke g r ct) (fun _ -> Cached<'R, 'E>.UnitTask) Runtime.error)
 
     /// Runs f on each item in order, stopping at the first error. Linear in the length of the list.
-    /// Cancellation is checked before each item.
+    /// Cancellation is checked before each item, and the thread is yielded every 1024 items.
     let forEach (items: 'A list) (f: 'A -> Effect<'R, 'E, 'B>) : Effect<'R, 'E, 'B list> =
         Effect(fun r ct ->
             task {
@@ -290,8 +296,15 @@ module Effect =
                 let mutable remaining = items
                 let mutable error = ValueNone
 
+                let mutable count = 0
+
                 while error.IsNone && not remaining.IsEmpty do
                     ct.ThrowIfCancellationRequested()
+                    count <- count + 1
+
+                    if count % Runtime.YieldEvery = 0 then
+                        do! Task.Yield()
+
                     let (Effect g) = f remaining.Head
                     remaining <- remaining.Tail
 

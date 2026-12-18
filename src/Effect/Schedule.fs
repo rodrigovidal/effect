@@ -100,9 +100,10 @@ module EffectSchedule =
                         | Continue delay ->
                             ct.ThrowIfCancellationRequested()
 
-                            if delay > TimeSpan.Zero then
+                            // Task.Delay rounds a delay under 1 ms down to no delay at all.
+                            if delay >= TimeSpan.FromMilliseconds 1.0 then
                                 do! Task.Delay(min delay Schedule.longestDelay, ct)
-                            elif attempt % 1024 = 1023 then
+                            elif attempt % Runtime.YieldEvery = Runtime.YieldEvery - 1 then
                                 do! Task.Yield()
 
                             attempt <- attempt + 1

@@ -17,6 +17,7 @@
     <Compile Include="TestClockTests.fs" />
     <Compile Include="ReviewTests.fs" />
     <Compile Include="ReviewRegressionTests.fs" />
+    <Compile Include="Round3RegressionTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

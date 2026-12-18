@@ -1,13 +1,24 @@
 namespace Eff
 
+open System
+open System.Runtime.ExceptionServices
 open System.Threading.Tasks
+
+/// For `return ()`, which is also what a trailing `do!` turns into: the cached unit effect, so it
+/// allocates nothing. A static check rather than a Return overload, which would break type
+/// inference of `return x` when the type of x isn't known yet.
+type internal ReturnCache<'R, 'E, 'A> private () =
+    static let isUnit = typeof<'A> = typeof<unit>
+    static let unitEffect: Effect<'R, 'E, 'A> =
+        if isUnit then unbox<Effect<'R, 'E, 'A>> (box Cached<'R, 'E>.Unit) else Unchecked.defaultof<_>
+
+    static member IsUnit = isUnit
+    static member Unit = unitEffect
 
 type EffectBuilder() =
 
-    member _.Return(a: 'A) : Effect<'R, 'E, 'A> = Effect.succeed a
-
-    /// `return ()`, which is also what a trailing `do!` turns into: no allocation.
-    member _.Return(() : unit) : Effect<'R, 'E, unit> = Cached<'R, 'E>.Unit
+    member _.Return(a: 'A) : Effect<'R, 'E, 'A> =
+        if ReturnCache<'R, 'E, 'A>.IsUnit then ReturnCache<'R, 'E, 'A>.Unit else Effect.succeed a
 
     member _.ReturnFrom(eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> = eff
 
@@ -35,6 +46,11 @@ type EffectBuilder() =
                 try
                     return! f r ct
                 with ex ->
+                    // Cancellation of the effect is not an error to handle: it propagates.
+                    // Use try/finally for cleanup on cancellation.
+                    if ex :? OperationCanceledException && ct.IsCancellationRequested then
+                        ExceptionDispatchInfo.Capture(ex).Throw()
+
                     let (Effect g) = handler ex
                     return! g r ct
             })
@@ -62,9 +78,14 @@ type EffectBuilder() =
                 let mutable error = None
 
                 use enumerator = sequence.GetEnumerator()
+                let mutable count = 0
 
-                while error.IsNone && enumerator.MoveNext() do
-                    ct.ThrowIfCancellationRequested()
+                while error.IsNone && (ct.ThrowIfCancellationRequested(); enumerator.MoveNext()) do
+                    count <- count + 1
+
+                    if count % Runtime.YieldEvery = 0 then
+                        do! Task.Yield()
+
                     let (Effect f) = body enumerator.Current
 
                     match! Runtime.invoke f r ct with
@@ -81,8 +102,14 @@ type EffectBuilder() =
             task {
                 let mutable error = None
 
-                while error.IsNone && guard () do
-                    ct.ThrowIfCancellationRequested()
+                let mutable count = 0
+
+                while error.IsNone && (ct.ThrowIfCancellationRequested(); guard ()) do
+                    count <- count + 1
+
+                    if count % Runtime.YieldEvery = 0 then
+                        do! Task.Yield()
+
                     let (Effect f) = body
 
                     match! Runtime.invoke f r ct with

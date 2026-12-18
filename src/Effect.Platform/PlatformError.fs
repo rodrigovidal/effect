@@ -16,3 +16,4 @@ type FileSystemError =
 
 type ConsoleError =
     | ReadError of message: string
+    | WriteError of message: string

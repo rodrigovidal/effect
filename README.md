@@ -91,7 +91,9 @@ let parsePort (text: string) : Effect<unit, AppError, int> =
     Effect.tryCatch (fun () -> int text) (fun _ -> InvalidConfig "port")
 ```
 
-`tryCatchTask` doesn't turn the cancellation of the effect's own token into an error: that still propagates.
+`tryCatchTask` doesn't turn the cancellation of the effect's own token into an error: that still propagates. Neither does `try ... with` inside `effect { }`: use `try ... finally` (or `Effect.ensuring`) for cleanup on cancellation.
+
+Loops over synchronous steps (`for` and `while` in `effect { }`, `Effect.forEach`, `retry`/`repeat`) check the token before each step and yield the thread every 1024 steps, so even an endless synchronous loop returns control to its caller and can be cancelled.
 
 ### Resources
 
@@ -151,7 +153,7 @@ let appLayer =
 let result = Layer.buildAndRun appLayer (getUser 1)
 ```
 
-Within one build, a layer used in several places is built once and shared, and released once, after everything that depends on it. Mark it with `Layer.fresh` to get a new instance at every use. If building or releasing throws, every layer already built is still released.
+Within one build, a layer used in several places is built once and shared, and released once, after everything that depends on it. Sharing is per layer value and input: the same layer composed onto two different inputs gives two instances, and a failed or released instance is never handed out again. Mark a layer with `Layer.fresh` to get a new instance of it, and of everything it is made of, at every use. If building or releasing throws, every layer already built is still released.
 
 ### Concurrency (Effect.Concurrency)
 
@@ -334,7 +336,7 @@ Delays are capped at `Schedule.longestDelay` (about 49 days, the most `Task.Dela
 | Service | Interface | Operations |
 |---|---|---|
 | `Http` | `IHttpClient` | `get`, `post`, `put`, `delete`, `send` (takes a function that builds the request, so it can be retried), `getText`, `getBytes`, `getStream` |
-| `FileSystem` | `IFileSystem` | `readAllText`, `readAllBytes`, `readLines`, `writeAllText`, `writeAllBytes`, `appendText`, `exists`, `delete`, `copy`, `move`, `createDirectory`, `listFiles`, `listDirectories` |
+| `FileSystem` | `IFileSystem` | `readAllText`, `readAllBytes`, `readLines`, `writeAllText`, `writeAllBytes`, `appendText`, `exists` (file or directory), `delete`, `copy`, `move`, `createDirectory`, `listFiles`, `listDirectories` |
 | `Console` | `IConsole` | `readLine`, `writeLine`, `write`, `writeError`, `testConsole` |
 
 ## Running the example

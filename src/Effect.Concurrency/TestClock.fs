@@ -46,6 +46,8 @@ type TestClock() =
     let sleepUntil (wakeTimeFrom: DateTimeOffset -> DateTimeOffset) : Effect<'R, 'E, unit> =
         Effect(fun _ ct ->
             task {
+                // Like Task.Delay: an already-cancelled sleep is cancelled, even with no time to wait.
+                ct.ThrowIfCancellationRequested()
                 let tcs = TaskCompletionSource<unit>()
 
                 // A wake time that is not in the future (Sleep 0, a negative duration) is due now.

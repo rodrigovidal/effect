@@ -14,45 +14,74 @@ type IConsole =
 
 module Console =
 
+    /// The read of the live console in progress, if any. A read that was cancelled can't be
+    /// stopped, so it is kept here and the next ReadLine takes its line instead of starting
+    /// another read: no line is lost.
+    let private readGate = obj ()
+    let mutable private pendingRead: Task<string> = null
+
+    /// Runs a console write, turning an I/O failure (a closed or broken output) into WriteError.
+    let private consoleWrite (f: unit -> unit) : Effect<'R, ConsoleError, unit> =
+        Effect(fun _ _ ->
+            try
+                f ()
+                Task.FromResult(Ok())
+            with :? IO.IOException as ex ->
+                Task.FromResult(Error(WriteError ex.Message)))
+
     let live : IConsole =
         { new IConsole with
-            /// Reads a line on a thread-pool thread. Cancelling the effect returns at once, but the
-            /// read itself can't be interrupted: it keeps waiting, and the line it then reads is lost.
+            /// Reads a line on a thread-pool thread. Cancelling the effect returns at once; the
+            /// read goes on, and the next ReadLine gets its line.
             member _.ReadLine() =
                 Effect(fun _ ct ->
                     task {
-                        try
-                            let! line = Task.Run<string>(fun () -> System.Console.ReadLine()).WaitAsync(ct)
-                            return Ok(Option.ofObj line)
-                        with :? IO.IOException as ex ->
-                            return Error(ReadError ex.Message)
+                        let mutable line = ValueNone
+
+                        while line.IsNone do
+                            let read =
+                                lock readGate (fun () ->
+                                    if isNull pendingRead then
+                                        pendingRead <- Task.Run<string>(fun () -> System.Console.ReadLine())
+
+                                    pendingRead)
+
+                            // Cancellation propagates here, leaving the read pending for the next caller.
+                            let! outcome =
+                                task {
+                                    try
+                                        let! text = read.WaitAsync(ct)
+                                        return Ok text
+                                    with :? IO.IOException as ex ->
+                                        return Error ex
+                                }
+
+                            // Whoever clears the pending read owns its line; a concurrent reader
+                            // that was waiting on the same read starts a new one.
+                            let mine =
+                                lock readGate (fun () ->
+                                    if obj.ReferenceEquals(pendingRead, read) then
+                                        pendingRead <- null
+                                        true
+                                    else
+                                        false)
+
+                            if mine then
+                                line <- ValueSome outcome
+
+                        match line.Value with
+                        | Ok text -> return Ok(Option.ofObj text)
+                        | Error ex -> return Error(ReadError ex.Message)
                     })
 
-            member _.WriteLine(text) =
-                Effect(fun _ _ ->
-                    task {
-                        System.Console.WriteLine(text)
-                        return (Ok(): Result<unit, ConsoleError>)
-                    })
+            member _.WriteLine(text) = consoleWrite (fun () -> System.Console.WriteLine(text))
+            member _.Write(text) = consoleWrite (fun () -> System.Console.Write(text))
+            member _.Error(text) = consoleWrite (fun () -> System.Console.Error.WriteLine(text)) }
 
-            member _.Write(text) =
-                Effect(fun _ _ ->
-                    task {
-                        System.Console.Write(text)
-                        return (Ok(): Result<unit, ConsoleError>)
-                    })
-
-            member _.Error(text) =
-                Effect(fun _ _ ->
-                    task {
-                        System.Console.Error.WriteLine(text)
-                        return (Ok(): Result<unit, ConsoleError>)
-                    }) }
-
-    /// A console for tests: ReadLine reads from Input, writes go to Output and Errors. Safe to use
-    /// from several fibers at once; read Output and Errors once the program has finished.
+    /// A console for tests: ReadLine reads from Input, writes go to Output and Errors. Input can be
+    /// filled while the program runs; read Output and Errors once the program has finished.
     let testConsole () =
-        let input = System.Collections.Generic.Queue<string>()
+        let input = System.Collections.Concurrent.ConcurrentQueue<string>()
         let output = System.Collections.Generic.List<string>()
         let errors = System.Collections.Generic.List<string>()
 
@@ -62,10 +91,9 @@ module Console =
                     Effect(fun _ _ ->
                         task {
                             let line =
-                                lock input (fun () ->
-                                    match input.TryDequeue() with
-                                    | true, line -> Some line
-                                    | false, _ -> None)
+                                match input.TryDequeue() with
+                                | true, line -> Some line
+                                | false, _ -> None
 
                             return Ok line
                         })

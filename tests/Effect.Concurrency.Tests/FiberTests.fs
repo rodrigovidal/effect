@@ -137,7 +137,7 @@ let ``zipPar runs effects in parallel`` () =
         let eff1: Effect<unit, FiberError, string> =
             Effect(fun () _ ->
                 task {
-                    started1.TrySetResult()
+                    started1.TrySetResult() |> ignore
                     do! started2.Task.WaitAsync(TimeSpan.FromSeconds 10.0)
                     return (Ok "a": Result<string, FiberError>)
                 })
@@ -145,7 +145,7 @@ let ``zipPar runs effects in parallel`` () =
         let eff2: Effect<unit, FiberError, int> =
             Effect(fun () _ ->
                 task {
-                    started2.TrySetResult()
+                    started2.TrySetResult() |> ignore
                     do! started1.Task.WaitAsync(TimeSpan.FromSeconds 10.0)
                     return (Ok 1: Result<int, FiberError>)
                 })

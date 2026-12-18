@@ -59,12 +59,18 @@ module Fiber =
     /// effect's typed error. If the fiber was interrupted, join propagates the cancellation as an
     /// OperationCanceledException, as cancellation does everywhere else in the library; use
     /// Fiber.await to get interruption as a value (None) instead.
+    ///
+    /// Cancelling the joining effect stops the wait (the fiber itself keeps running unless it is
+    /// a child of the joiner) and propagates as OperationCanceledException.
     let join (fiber: Fiber<'E, 'A>) : Effect<'R, 'E, 'A> =
-        Effect(fun _ _ ->
+        Effect(fun _ ct ->
             task {
                 try
-                    return! fiber.Task
+                    return! fiber.Task.WaitAsync(ct)
                 with
+                | :? OperationCanceledException as oce when ct.IsCancellationRequested ->
+                    ExceptionDispatchInfo.Capture(oce).Throw()
+                    return Unchecked.defaultof<_>
                 | :? OperationCanceledException ->
                     return!
                         Task.FromException<Result<'A, 'E>>(
@@ -77,35 +83,40 @@ module Fiber =
             })
 
     /// Interrupts the fiber and waits for it to stop. Does nothing if it already finished.
+    /// Cancelling the interrupting effect stops the wait.
     let interrupt (fiber: Fiber<'E, 'A>) : Effect<'R, 'E2, unit> =
-        Effect(fun _ _ ->
+        Effect(fun _ ct ->
             task {
                 if not fiber.Task.IsCompleted then
                     // The fiber may finish (and release its token source) concurrently.
                     try fiber.CancellationSource.Cancel() with :? ObjectDisposedException -> ()
 
                 try
-                    let! _ = fiber.Task
+                    let! _ = fiber.Task.WaitAsync(ct)
                     ()
                 with
-                | :? OperationCanceledException -> ()
+                | :? OperationCanceledException when not ct.IsCancellationRequested -> ()
                 | :? AggregateException -> ()
 
                 return (Ok(): Result<unit, 'E2>)
             })
 
     /// Waits for the fiber without throwing on interruption: Some value when it completed,
-    /// None when it was interrupted, and the fiber's typed error when it failed.
+    /// None when it was interrupted, and the fiber's typed error when it failed. Cancelling the
+    /// awaiting effect stops the wait and propagates as OperationCanceledException.
     let await (fiber: Fiber<'E, 'A>) : Effect<'R, 'E, 'A option> =
-        Effect(fun _ _ ->
+        Effect(fun _ ct ->
             task {
                 try
-                    let! result = fiber.Task
+                    let! result = fiber.Task.WaitAsync(ct)
 
                     match result with
                     | Ok a -> return Ok(Some a)
                     | Error e -> return Error e
                 with
+                | :? OperationCanceledException as oce when ct.IsCancellationRequested ->
+                    ExceptionDispatchInfo.Capture(oce).Throw()
+                    return Unchecked.defaultof<_>
                 | :? OperationCanceledException ->
                     return Ok None
                 | :? AggregateException as ae
@@ -374,13 +385,17 @@ module EffectConcurrency =
                     with
                     | :? OperationCanceledException -> ()
 
+                    // The timer can win because the parent was cancelled: that is cancellation,
+                    // not a timeout.
+                    ct.ThrowIfCancellationRequested()
                     return (Ok None: Result<'A option, 'E>)
             })
 
     /// Runs parent while the children run in the background. When parent finishes, the children
     /// are cancelled and all awaited, so none outlives supervised. The result is parent's, except
     /// that a child that died with a defect (an exception other than its cancellation) makes
-    /// supervised throw it, unless parent threw too: parent's own exception wins. The children's
+    /// supervised throw it, unless parent threw too: parent's own exception wins. A child's
+    /// OperationCanceledException counts as a defect when nobody had cancelled it. The children's
     /// own results and typed errors are discarded.
     let supervised
         (children: Effect<'R, 'E, 'A> list)
@@ -405,6 +420,9 @@ module EffectConcurrency =
                             return Choice2Of2 ex
                     }
 
+                // A child that ended with OperationCanceledException before anyone cancelled it
+                // (neither us nor the parent's token) died on its own: that is a defect.
+                let endedBeforeCancel = childTasks |> List.map (fun t -> t.IsCompleted)
                 cts.Cancel()
 
                 try
@@ -412,13 +430,24 @@ module EffectConcurrency =
                 with _ ->
                     ()
 
+                let exceptionsOf (t: Task) : exn list =
+                    if t.IsFaulted then
+                        List.ofSeq t.Exception.InnerExceptions
+                    elif t.IsCanceled then
+                        try
+                            t.GetAwaiter().GetResult()
+                            []
+                        with ex ->
+                            [ ex ]
+                    else
+                        []
+
                 let childDefect =
-                    childTasks
-                    |> List.tryPick (fun t ->
-                        if t.IsFaulted then
-                            t.Exception.InnerExceptions |> Seq.tryFind (fun e -> not (e :? OperationCanceledException))
-                        else
-                            None)
+                    List.zip childTasks endedBeforeCancel
+                    |> List.tryPick (fun (t, early) ->
+                        exceptionsOf t
+                        |> List.tryFind (fun e ->
+                            not (e :? OperationCanceledException) || (early && not ct.IsCancellationRequested)))
 
                 match outcome, childDefect with
                 | Choice2Of2 ex, _

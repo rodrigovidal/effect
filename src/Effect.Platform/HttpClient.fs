@@ -30,43 +30,60 @@ module Http =
             response.Dispose()
             Error error
 
-    /// Sends a request. A timeout of the HttpClient becomes Timeout and a network failure
-    /// ConnectionError; cancellation of the effect itself propagates as OperationCanceledException.
+    /// The URL a request goes to, as it is sent: resolved against the client's BaseAddress and
+    /// still escaped.
+    let private describe (client: HttpClient) (uri: Uri) : string =
+        match uri, client.BaseAddress with
+        | null, null -> ""
+        | null, baseAddress -> baseAddress.AbsoluteUri
+        | uri, _ when uri.IsAbsoluteUri -> uri.AbsoluteUri
+        | uri, null -> uri.OriginalString
+        | uri, baseAddress -> Uri(baseAddress, uri).AbsoluteUri
+
+    /// A network failure is ConnectionError, unless the exception carries a status code (a proxy
+    /// refusing the request, say): then it is RequestFailed with that code.
+    let private fromRequestException (ex: HttpRequestException) : HttpError =
+        if ex.StatusCode.HasValue then RequestFailed(ex.Message, Some(int ex.StatusCode.Value))
+        else ConnectionError ex.Message
+
+    /// Sends the request createRequest builds, on every run of the effect. A timeout of the
+    /// HttpClient becomes Timeout and a network failure ConnectionError; cancellation of the
+    /// effect itself propagates as OperationCanceledException. The request is disposed once sent;
+    /// its content too when ownsContent (Send), not when the caller passed it in (Post, Put).
     let private request
-        (url: string)
-        (send: CancellationToken -> Task<HttpResponseMessage>)
+        (client: HttpClient)
+        (ownsContent: bool)
+        (createRequest: unit -> HttpRequestMessage)
         : Effect<'R, HttpError, HttpResponseMessage> =
         Effect(fun _ ct ->
             task {
+                let req = createRequest ()
+
                 try
-                    let! response = send ct
-                    return checkStatus response
-                with
-                | :? TaskCanceledException when not ct.IsCancellationRequested -> return Error(HttpError.Timeout url)
-                | :? HttpRequestException as ex -> return Error(ConnectionError ex.Message)
+                    try
+                        let! response = client.SendAsync(req, ct)
+                        return checkStatus response
+                    with
+                    | :? TaskCanceledException when not ct.IsCancellationRequested ->
+                        return Error(HttpError.Timeout(describe client req.RequestUri))
+                    | :? HttpRequestException as ex -> return Error(fromRequestException ex)
+                finally
+                    if not ownsContent then
+                        req.Content <- null
+
+                    req.Dispose()
             })
 
     let fromHttpClient (client: HttpClient) : IHttpClient =
+        let withContent (method: HttpMethod) (url: string) (content: HttpContent) () =
+            new HttpRequestMessage(method, url, Content = content)
+
         { new IHttpClient with
-            member _.Get(url) = request url (fun ct -> client.GetAsync(url, ct))
-            member _.Post(url, content) = request url (fun ct -> client.PostAsync(url, content, ct))
-            member _.Put(url, content) = request url (fun ct -> client.PutAsync(url, content, ct))
-            member _.Delete(url) = request url (fun ct -> client.DeleteAsync(url, ct))
-
-            member _.Send(createRequest) =
-                Effect(fun r ct ->
-                    let req = createRequest ()
-
-                    // The URL as it is sent: a relative URI is resolved against the client's BaseAddress.
-                    let url =
-                        match req.RequestUri, client.BaseAddress with
-                        | null, null -> ""
-                        | null, baseAddress -> string baseAddress
-                        | uri, baseAddress when not uri.IsAbsoluteUri && not (isNull baseAddress) -> string (Uri(baseAddress, uri))
-                        | uri, _ -> string uri
-
-                    let (Effect send) = request url (fun ct -> client.SendAsync(req, ct))
-                    send r ct) }
+            member _.Get(url) = request client true (fun () -> new HttpRequestMessage(HttpMethod.Get, url))
+            member _.Post(url, content) = request client false (withContent HttpMethod.Post url content)
+            member _.Put(url, content) = request client false (withContent HttpMethod.Put url content)
+            member _.Delete(url) = request client true (fun () -> new HttpRequestMessage(HttpMethod.Delete, url))
+            member _.Send(createRequest) = request client true createRequest }
 
     let get (url: string) (client: IHttpClient) = client.Get(url)
     let post (url: string) (content: HttpContent) (client: IHttpClient) = client.Post(url, content)

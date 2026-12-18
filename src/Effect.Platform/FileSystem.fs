@@ -15,7 +15,9 @@ type IFileSystem =
     abstract WriteAllText<'R> : path: string * content: string -> Effect<'R, FileSystemError, unit>
     abstract WriteAllBytes<'R> : path: string * bytes: byte array -> Effect<'R, FileSystemError, unit>
     abstract AppendText<'R> : path: string * content: string -> Effect<'R, FileSystemError, unit>
+    /// Whether a file or a directory exists at path.
     abstract Exists<'R> : path: string -> Effect<'R, FileSystemError, bool>
+    /// Deletes a file. Deleting a missing file does nothing; a directory is an IOError.
     abstract Delete<'R> : path: string -> Effect<'R, FileSystemError, unit>
     abstract Copy<'R> : source: string * dest: string -> Effect<'R, FileSystemError, unit>
     abstract Move<'R> : source: string * dest: string -> Effect<'R, FileSystemError, unit>
@@ -29,7 +31,7 @@ module FileSystem =
     /// Other exceptions (invalid arguments, cancellation) propagate.
     let private toError (path: string) (ex: exn) : FileSystemError option =
         match ex with
-        | :? FileNotFoundException as e -> Some(FileNotFound(e.FileName |> Option.ofObj |> Option.defaultValue path))
+        | :? FileNotFoundException -> Some(FileNotFound path)
         | :? DirectoryNotFoundException -> Some(DirectoryNotFound path)
         | :? UnauthorizedAccessException -> Some(AccessDenied path)
         | :? PathTooLongException -> Some(PathTooLong path)
@@ -53,20 +55,34 @@ module FileSystem =
     let private ioSync (path: string) (run: unit -> 'A) : Effect<'R, FileSystemError, 'A> =
         io path (fun _ -> Task.FromResult(run ()))
 
-    /// For two-path operations (Copy, Move): the source when it can't be opened for reading
-    /// (missing, no permission), the destination otherwise.
-    let private blame (source: string) (dest: string) () =
-        let sourceReadable =
-            try
-                use _ = File.OpenRead(source)
-                true
-            with _ ->
-                false
+    let private canRead (path: string) =
+        try
+            use _ = File.OpenRead(path)
+            true
+        with _ ->
+            false
 
-        if sourceReadable then dest else source
+    /// Whether a file can be created in dir, which moving a file out of it also needs.
+    let private canWriteIn (dir: string) =
+        try
+            let probe = Path.Combine(dir, $".effect-probe-{Guid.NewGuid():N}")
+            use _ = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose)
+            true
+        with _ ->
+            false
 
-    let private ioTwoPaths (source: string) (dest: string) (run: unit -> unit) : Effect<'R, FileSystemError, unit> =
-        ioAbout (blame source dest) (fun _ -> Task.FromResult(run ()))
+    /// For Copy and Move, worked out only when an error occurs: the source when it can't be read
+    /// (missing, no permission) or, for a move, when its directory can't be written; the
+    /// destination otherwise.
+    let private blame (isMove: bool) (source: string) (dest: string) () =
+        let sourceDir = Path.GetDirectoryName(Path.GetFullPath source)
+
+        if not (canRead source) then source
+        elif isMove && not (canWriteIn sourceDir) then source
+        else dest
+
+    let private ioTwoPaths isMove (source: string) (dest: string) (run: unit -> unit) : Effect<'R, FileSystemError, unit> =
+        ioAbout (blame isMove source dest) (fun _ -> Task.FromResult(run ()))
 
     let live : IFileSystem =
         { new IFileSystem with
@@ -83,10 +99,19 @@ module FileSystem =
             member _.WriteAllText(path, content) = io path (fun ct -> task { do! File.WriteAllTextAsync(path, content, ct) })
             member _.WriteAllBytes(path, bytes) = io path (fun ct -> task { do! File.WriteAllBytesAsync(path, bytes, ct) })
             member _.AppendText(path, content) = io path (fun ct -> task { do! File.AppendAllTextAsync(path, content, ct) })
-            member _.Exists(path) = ioSync path (fun () -> File.Exists(path))
-            member _.Delete(path) = ioSync path (fun () -> File.Delete(path))
-            member _.Copy(source, dest) = ioTwoPaths source dest (fun () -> File.Copy(source, dest, true))
-            member _.Move(source, dest) = ioTwoPaths source dest (fun () -> File.Move(source, dest, true))
+            member _.Exists(path) = ioSync path (fun () -> File.Exists(path) || Directory.Exists(path))
+
+            member _.Delete(path) =
+                ioSync path (fun () ->
+                    // File.Delete on a directory throws UnauthorizedAccessException, which would
+                    // read as AccessDenied.
+                    if Directory.Exists(path) then
+                        raise (IOException($"'{path}' is a directory, not a file"))
+
+                    File.Delete(path))
+
+            member _.Copy(source, dest) = ioTwoPaths false source dest (fun () -> File.Copy(source, dest, true))
+            member _.Move(source, dest) = ioTwoPaths true source dest (fun () -> File.Move(source, dest, true))
             member _.CreateDirectory(path) = ioSync path (fun () -> Directory.CreateDirectory(path) |> ignore)
             member _.ListFiles(path) = ioSync path (fun () -> Directory.GetFiles(path) |> List.ofArray)
             member _.ListDirectories(path) = ioSync path (fun () -> Directory.GetDirectories(path) |> List.ofArray) }
