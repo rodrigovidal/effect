@@ -393,11 +393,22 @@ module Stream =
 
     /// After a typed error, continues with the stream handler builds from it. The items emitted
     /// before the error stay emitted. Defects and cancellation propagate.
+    /// When the consumer had already stopped, the handler doesn't run: the stream ends with Ok.
     let catchAll (handler: 'E1 -> Stream<'R, 'E2, 'A>) (Stream run) : Stream<'R, 'E2, 'A> =
         Stream(fun r ct emit ->
             task {
-                match! run r ct emit with
+                let stopped = ref false
+
+                let tracked a =
+                    task {
+                        let! wantsMore = emit a
+                        if not wantsMore then stopped.Value <- true
+                        return wantsMore
+                    }
+
+                match! run r ct tracked with
                 | Ok() -> return Ok()
+                | Error _ when stopped.Value -> return Ok()
                 | Error e ->
                     let (Stream recover) = handler e
                     return! recover r ct emit
@@ -813,10 +824,13 @@ module Stream =
 
                 let! outcome = producer
 
-                match consumed with
-                | Choice2Of2 ex -> return rethrow ex
-                | Choice1Of2() when stoppedEarly -> return Ok()
-                | Choice1Of2() -> return outcomeOf outcome
+                match consumed, outcome with
+                | Choice2Of2 ex, _ -> return rethrow ex
+                // After an early stop, the upstream's typed error doesn't matter (as with take),
+                // but a defect is never hidden; the cancellation we asked for is not one.
+                | Choice1Of2(), Choice2Of2 ex when stoppedEarly && not (ex :? OperationCanceledException) -> return rethrow ex
+                | Choice1Of2(), _ when stoppedEarly -> return Ok()
+                | Choice1Of2(), _ -> return outcomeOf outcome
             })
 
     /// Pairs the items of two streams, run at the same time, and combines each pair with f.
@@ -839,16 +853,22 @@ module Stream =
                             let mutable go = true
 
                             while go do
-                                let! hasLeft = leftReader.WaitToReadAsync(ct)
+                                // Waits on both sides at once, so a side that ends is seen at once,
+                                // even while the other has nothing to give.
+                                let waitLeft = leftReader.WaitToReadAsync(ct).AsTask()
+                                let waitRight = rightReader.WaitToReadAsync(ct).AsTask()
+                                let! first = Task.WhenAny(waitLeft, waitRight)
+                                let firstIsLeft = obj.ReferenceEquals(first, waitLeft)
+                                let! firstHasItem = first
 
-                                if not hasLeft then
-                                    endedLeft <- Some true
+                                if not firstHasItem then
+                                    endedLeft <- Some firstIsLeft
                                     go <- false
                                 else
-                                    let! hasRight = rightReader.WaitToReadAsync(ct)
+                                    let! otherHasItem = if firstIsLeft then waitRight else waitLeft
 
-                                    if not hasRight then
-                                        endedLeft <- Some false
+                                    if not otherHasItem then
+                                        endedLeft <- Some(not firstIsLeft)
                                         go <- false
                                     else
                                         let _, a = leftReader.TryRead()
@@ -944,7 +964,10 @@ module Stream =
                                 stopped.Value <- true
 
                             return wantsMore
-                        | ValueNone -> return false
+                        | ValueNone ->
+                            // It failed (or was cancelled): nothing after it is emitted.
+                            stopped.Value <- true
+                            return false
                     }
 
                 let! outcome =

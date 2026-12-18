@@ -19,6 +19,8 @@
     <Compile Include="SemaphoreTests.fs" />
     <Compile Include="HubTests.fs" />
     <Compile Include="StreamOperatorTests.fs" />
+    <Compile Include="StreamReviewTests.fs" />
+    <Compile Include="ClockReviewTests.fs" />
     <Compile Include="ReviewTests.fs" />
     <Compile Include="ReviewRegressionTests.fs" />
     <Compile Include="Round3RegressionTests.fs" />

@@ -337,7 +337,7 @@ let resultTask =
     |> Effect.run env
 
 let! _ = clock.WaitForSleepers 1      // the first retry is waiting
-clock.Advance(TimeSpan.FromSeconds 1.0) // runs it right away
+clock.Advance(TimeSpan.FromSeconds 1.0) // runs it right away; Advance goes wake time by wake time, like real time
 ```
 
 ## API overview

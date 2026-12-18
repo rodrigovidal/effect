@@ -6,8 +6,12 @@ open System.Threading
 open System.Threading.Tasks
 
 /// A virtual clock for tests. Sleepers wait until the clock is moved past their wake time with
-/// Advance, AdvanceByMillis or Set. Sleepers are woken synchronously: when Advance returns,
-/// they have already resumed up to their next await.
+/// Advance, AdvanceByMillis or Set. Moving the clock forward goes from one wake time to the next,
+/// in order: each sleeper wakes at its own time (that is what Now reads when it resumes), and
+/// a sleep it starts then counts from there, so a chain of sleeps advances as it would in real
+/// time. Sleepers are woken synchronously: they resume, up to their next await, before the clock
+/// moves on. Work that resumes on another thread instead (a Task.Run, say) is not waited for;
+/// use WaitForSleepers to advance step by step around it.
 ///
 /// Run code under it with Clock.withClock, and Effect.sleep, schedules, timeouts and
 /// Stream.throttle all wait on it:
@@ -32,23 +36,35 @@ type TestClock() =
             if list.Count = 0 then sleepers.Remove(wakeTime) |> ignore
         | false, _ -> ()
 
-    /// Removes the sleepers that are due, under the lock. They are woken after the lock is
-    /// released, so a woken sleeper can sleep again without touching a collection in use.
-    let takeDueSleepers () : TaskCompletionSource<unit> list =
-        let due = sleepers.Keys |> Seq.takeWhile (fun k -> k <= currentTime) |> List.ofSeq
+    /// Moves to the earliest wake time not after target and takes its sleepers, under the lock;
+    /// or, when none is left, moves to target and returns no sleepers.
+    let stepTowards (target: DateTimeOffset) : ResizeArray<TaskCompletionSource<unit>> =
+        lock lockObj (fun () ->
+            if sleepers.Count > 0 && (Seq.head sleepers.Keys) <= target then
+                let wake = Seq.head sleepers.Keys
+                let due = sleepers.[wake]
+                sleepers.Remove(wake) |> ignore
+                if wake > currentTime then currentTime <- wake
+                due
+            else
+                currentTime <- target
+                ResizeArray())
 
-        [ for key in due do
-              yield! sleepers.[key]
-              sleepers.Remove(key) |> ignore ]
-
+    /// Wakes the sleepers one wake time after the other, up to target. They are woken after the
+    /// lock is released, so a woken sleeper can sleep again, and that new sleep is taken into
+    /// account by the next step if it is due by target.
     let moveTo (update: DateTimeOffset -> DateTimeOffset) =
-        let due =
-            lock lockObj (fun () ->
-                currentTime <- update currentTime
-                takeDueSleepers ())
+        let target = lock lockObj (fun () -> update currentTime)
+        let mutable go = true
 
-        for tcs in due do
-            tcs.TrySetResult(()) |> ignore
+        while go do
+            let due = stepTowards target
+
+            if due.Count = 0 then
+                go <- false
+            else
+                for tcs in due do
+                    tcs.TrySetResult(()) |> ignore
 
     /// Sleeps for duration of virtual time. Timeout.InfiniteTimeSpan waits until cancelled.
     /// Like Task.Delay, a negative duration (other than infinite) or one longer than about 49.7
@@ -65,16 +81,19 @@ type TestClock() =
             let tcs = TaskCompletionSource<unit>()
             let forever = duration = Timeout.InfiniteTimeSpan
 
-            // A wake time that is not in the future (Sleep 0) is due now. A sleep forever is
-            // never registered: no Advance can reach it.
+            // A wake time that is not in the future is due now. Like Task.Delay, a duration is
+            // counted in whole milliseconds, so one under 1 ms is no wait at all. A sleep forever
+            // is never registered: no Advance can reach it.
             let wake =
                 lock lockObj (fun () ->
                     if forever then
                         DateTimeOffset.MaxValue
                     else
+                        let whole = TimeSpan.FromMilliseconds(Math.Floor duration.TotalMilliseconds)
+
                         let wake =
-                            if duration >= DateTimeOffset.MaxValue - currentTime then DateTimeOffset.MaxValue
-                            else currentTime.Add(duration)
+                            if whole >= DateTimeOffset.MaxValue - currentTime then DateTimeOffset.MaxValue
+                            else currentTime.Add(whole)
 
                         if wake <= currentTime then
                             tcs.TrySetResult(()) |> ignore

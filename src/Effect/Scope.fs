@@ -47,13 +47,14 @@ module Scope =
             })
 
     /// Acquires a disposable resource and disposes of it when the scope closes (DisposeAsync for
-    /// an IAsyncDisposable).
+    /// an IAsyncDisposable). Like use, a null resource is not disposed.
     let acquireDisposable (acquire: Effect<'R, 'E, 'A>) (scope: Scope<'R, 'E>) : Effect<'R, 'E, 'A> when 'A :> IDisposable =
         acquireRelease
             acquire
             (fun resource ->
                 Effect(fun _ _ ->
                     match box resource with
+                    | null -> Task.FromResult(Ok())
                     | :? IAsyncDisposable as d ->
                         task {
                             do! d.DisposeAsync()
