@@ -29,7 +29,7 @@ let program =
 do! Fiber.interrupt fiber
 
 // Race multiple effects
-let! fastest = EffectConcurrency.raceAll [ server1; server2 ]
+let! fastest = EffectConcurrency.raceAll [ server1; server2 ]  // first success wins
 
 // Timeout
 let! result = myEffect |> EffectConcurrency.timeout (TimeSpan.FromSeconds 5.0)

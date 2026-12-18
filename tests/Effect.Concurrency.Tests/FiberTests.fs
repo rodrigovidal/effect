@@ -558,7 +558,7 @@ let ``join propagates typed error from fiber`` () =
     }
 
 [<Fact>]
-let ``fiber status shows Interrupted when task is faulted`` () =
+let ``fiber status shows Died with the exception when the fiber hits a defect`` () =
     task {
         let faulting: Effect<unit, FiberError, int> =
             Effect(fun () _ ->
@@ -569,6 +569,26 @@ let ``fiber status shows Interrupted when task is faulted`` () =
         let program =
             effect {
                 let! fiber = EffectConcurrency.fork () faulting
+                do! Effect.sleep 50
+                return Fiber.status fiber
+            }
+
+        let! result = Effect.run () program
+
+        match result with
+        | Ok(Died ex) -> Assert.Equal("kaboom", ex.Message)
+        | other -> failwith $"Expected Died, got {other}"
+    }
+
+[<Fact>]
+let ``fiber status shows Interrupted when the fiber's work is cancelled`` () =
+    task {
+        let cancelled: Effect<unit, FiberError, int> =
+            Effect(fun () _ -> Task.FromCanceled<Result<int, FiberError>>(CancellationToken(true)))
+
+        let program =
+            effect {
+                let! fiber = EffectConcurrency.fork () cancelled
                 do! Effect.sleep 50
                 return Fiber.status fiber
             }
@@ -687,4 +707,97 @@ let ``zipPar does not leave the first effect running when the second fails with 
         Assert.Equal("defect in second", ex.Message)
         // zipPar must not return while the first effect is still running in the background.
         Assert.True(firstFinished, "first effect was still running after zipPar returned")
+    }
+
+// ---------------------------------------------------------------------------
+// raceAll: first success wins; raceFirst: first to finish wins
+// ---------------------------------------------------------------------------
+
+let private after (ms: int) (result: Result<string, FiberError>) : Effect<unit, FiberError, string> =
+    Effect(fun () ct ->
+        task {
+            do! Task.Delay(ms, ct)
+            return result
+        })
+
+[<Fact>]
+let ``raceAll returns the first success even when a faster effect fails`` () =
+    task {
+        let! result =
+            EffectConcurrency.raceAll [ after 10 (Error Boom); after 100 (Ok "slow success") ]
+            |> Effect.run ()
+
+        Assert.Equal(Ok "slow success", result)
+    }
+
+[<Fact>]
+let ``raceAll fails with the last error when every effect fails`` () =
+    task {
+        let! result =
+            EffectConcurrency.raceAll [ after 10 (Error Boom); after 80 (Error Timeout) ]
+            |> Effect.run ()
+
+        Assert.Equal((Error Timeout: Result<string, FiberError>), result)
+    }
+
+[<Fact>]
+let ``raceAll cancels the losers once a winner succeeds`` () =
+    task {
+        let mutable loserCancelled = false
+
+        let loser: Effect<unit, FiberError, string> =
+            Effect(fun () ct ->
+                task {
+                    try
+                        do! Task.Delay(5000, ct)
+                        return Ok "loser"
+                    with :? OperationCanceledException ->
+                        loserCancelled <- true
+                        return Ok "cancelled"
+                })
+
+        let! result =
+            EffectConcurrency.raceAll [ loser; after 10 (Ok "winner") ]
+            |> Effect.run ()
+
+        Assert.Equal(Ok "winner", result)
+        // raceAll awaits the losers before returning, so the flag is already set.
+        Assert.True(loserCancelled)
+    }
+
+[<Fact>]
+let ``raceAll propagates a defect instead of waiting for a success`` () =
+    task {
+        let defect: Effect<unit, FiberError, string> =
+            Effect(fun () _ ->
+                task {
+                    do! Task.Delay(10)
+                    return failwith "racer defect"
+                })
+
+        let! ex =
+            Assert.ThrowsAsync<exn>(fun () ->
+                EffectConcurrency.raceAll [ defect; after 5000 (Ok "slow") ] |> Effect.run () :> Task)
+
+        Assert.Equal("racer defect", ex.Message)
+    }
+
+[<Fact>]
+let ``raceAll of an empty list fails with ArgumentException`` () =
+    task {
+        let! _ =
+            Assert.ThrowsAsync<ArgumentException>(fun () ->
+                (EffectConcurrency.raceAll ([]: Effect<unit, FiberError, string> list)) |> Effect.run () :> Task)
+
+        ()
+    }
+
+[<Fact>]
+let ``raceFirst returns the first effect to finish, even a failure`` () =
+    task {
+        let! result =
+            EffectConcurrency.raceFirst [ after 10 (Error Boom); after 100 (Ok "slow success") ]
+            |> Effect.run ()
+
+        Assert.Equal((Error Boom: Result<string, FiberError>), result)
     }

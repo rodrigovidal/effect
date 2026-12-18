@@ -190,9 +190,14 @@ let withTimeout =
     |> EffectConcurrency.timeout (TimeSpan.FromSeconds 5.0)
 // Ok (Some result) or Ok None
 
-// Race
+// Race: the first success wins; the others are cancelled.
+// Fails only if every server fails (with the last error).
 let fastest =
     EffectConcurrency.raceAll [ server1; server2; server3 ]
+
+// The first result, success or failure
+let firstAnswer =
+    EffectConcurrency.raceFirst [ server1; server2; server3 ]
 ```
 
 ### Platform (Effect.Platform)
@@ -296,13 +301,13 @@ let! result = resultTask    // Ok "done"
 
 | Type | Operations |
 |---|---|
-| `Fiber` | `fork`, `forkEffect`, `join`, `interrupt`, `await`, `status` |
+| `Fiber` | `fork`, `forkEffect`, `join`, `interrupt`, `await`, `status` (`Running`, `Completed`, `Failed`, `Interrupted`, `Died`) |
 | `Ref` | `make`, `get`, `set`, `update`, `modify`, `getAndSet`, `updateAndGet` |
 | `Deferred` | `make`, `succeed`, `fail`, `await`, `poll`, `state` |
 | `Queue` | `bounded`, `unbounded`, `put`, `take`, `offer`, `poll`, `size`, `isEmpty`, `isFull` |
 | `Stream` | `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `map`, `filter`, `flatMap`, `take`, `drop`, `grouped`, `throttle`, `merge`, `runCollect`, `runForEach`, `runFold`, `runDrain` |
 | `TestClock` | `Sleep`, `SleepTimeSpan`, `Advance`, `AdvanceByMillis`, `Set`, `WaitForSleepers` |
-| Combinators | `zipPar`, `raceAll`, `timeout`, `supervised` |
+| Combinators | `zipPar`, `raceAll` (first success), `raceFirst` (first result), `timeout`, `supervised` |
 
 ### Platform
 

@@ -6,9 +6,14 @@ open System.Threading.Tasks
 
 type FiberStatus<'E, 'A> =
     | Running
+    /// The fiber succeeded.
     | Completed of 'A
+    /// The fiber failed with a typed error.
     | Failed of 'E
+    /// The fiber was interrupted or its work was cancelled.
     | Interrupted
+    /// The fiber hit a defect: an unexpected exception.
+    | Died of exn
 
 type Fiber<'E, 'A> =
     { Task: Task<Result<'A, 'E>>
@@ -29,14 +34,23 @@ module private TaskHelper =
 module Fiber =
 
     let status (fiber: Fiber<'E, 'A>) : FiberStatus<'E, 'A> =
-        if fiber.CancellationSource.IsCancellationRequested then
+        let t = fiber.Task
+
+        if fiber.CancellationSource.IsCancellationRequested || t.IsCanceled then
             Interrupted
-        elif not fiber.Task.IsCompleted then
+        elif not t.IsCompleted then
             Running
-        elif fiber.Task.IsFaulted then
-            Interrupted
+        elif t.IsFaulted then
+            let inner = t.Exception.InnerExceptions
+
+            if inner |> Seq.forall (fun e -> e :? OperationCanceledException) then
+                Interrupted
+            elif inner.Count = 1 then
+                Died inner.[0]
+            else
+                Died t.Exception
         else
-            match fiber.Task.Result with
+            match t.Result with
             | Ok a -> Completed a
             | Error e -> Failed e
 
@@ -152,9 +166,14 @@ module EffectConcurrency =
                     | Error e -> return Error e
             })
 
-    let raceAll (effects: Effect<'R, 'E, 'A> list) : Effect<'R, 'E, 'A> =
+    /// Starts every effect and returns the result of the first one to finish, success or
+    /// failure, then cancels and awaits the others.
+    let raceFirst (effects: Effect<'R, 'E, 'A> list) : Effect<'R, 'E, 'A> =
         Effect(fun r ct ->
             task {
+                if effects.IsEmpty then
+                    invalidArg (nameof effects) "raceFirst needs at least one effect"
+
                 let ctsList =
                     effects |> List.map (fun _ -> CancellationTokenSource.CreateLinkedTokenSource(ct))
 
@@ -179,6 +198,50 @@ module EffectConcurrency =
                 finally
                     for cts in ctsList do
                         cts.Dispose()
+            })
+
+    /// Starts every effect and returns the first success, then cancels and awaits the others.
+    /// Typed failures are skipped while another effect may still succeed; if every effect fails,
+    /// the result is the error of the last one to fail. A defect (exception) in any effect ends
+    /// the race and propagates. Use raceFirst for the first result, success or failure.
+    let raceAll (effects: Effect<'R, 'E, 'A> list) : Effect<'R, 'E, 'A> =
+        Effect(fun r ct ->
+            task {
+                if effects.IsEmpty then
+                    invalidArg (nameof effects) "raceAll needs at least one effect"
+
+                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+
+                let pending =
+                    effects
+                    |> List.map (fun (Effect f) -> TaskHelper.runAsync (fun () -> f r cts.Token) cts.Token)
+                    |> ResizeArray
+
+                let mutable outcome: Task<Result<'A, 'E>> voption = ValueNone
+                let mutable lastError = ValueNone
+
+                while outcome.IsNone && pending.Count > 0 do
+                    let! finished = Task.WhenAny(pending)
+                    pending.Remove(finished) |> ignore
+
+                    if not finished.IsCompletedSuccessfully then
+                        // Defect or cancellation: it ends the race.
+                        outcome <- ValueSome finished
+                    else
+                        match finished.Result with
+                        | Ok _ -> outcome <- ValueSome finished
+                        | Error e -> lastError <- ValueSome e
+
+                // Cancel the losers and wait for them, so none keeps running after the race.
+                cts.Cancel()
+
+                for t in pending do
+                    try let! _ = t in () with _ -> ()
+
+                match outcome, lastError with
+                | ValueSome winner, _ -> return! winner
+                | ValueNone, ValueSome e -> return Error e
+                | ValueNone, ValueNone -> return invalidOp "raceAll finished without a result"
             })
 
     let timeout (duration: TimeSpan) (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A option> =

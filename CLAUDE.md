@@ -71,7 +71,7 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 
 - Effect module functions: `Effect.succeed`, `Effect.map`, `Effect.run`
 - Schedule runner: `EffectSchedule.retry`, `EffectSchedule.repeat` (separate module to avoid F# partial module conflict)
-- Concurrency: `EffectConcurrency.fork`, `EffectConcurrency.zipPar`, `EffectConcurrency.raceAll`
+- Concurrency: `EffectConcurrency.fork`, `EffectConcurrency.zipPar`, `EffectConcurrency.raceAll` (first success), `EffectConcurrency.raceFirst` (first result)
 - Fiber operations: `Fiber.join`, `Fiber.interrupt`, `Fiber.await`
 - Data structures: `Ref.make`, `Queue.bounded`, `Deferred.await`, `Stream.fromList`
 - Platform: `Http.fromHttpClient`, `FileSystem.live`, `Console.testConsole`
