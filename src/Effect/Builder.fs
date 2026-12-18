@@ -6,6 +6,9 @@ type EffectBuilder() =
 
     member _.Return(a: 'A) : Effect<'R, 'E, 'A> = Effect.succeed a
 
+    /// `return ()`, which is also what a trailing `do!` turns into: no allocation.
+    member _.Return(() : unit) : Effect<'R, 'E, unit> = Cached<'R, 'E>.Unit
+
     member _.ReturnFrom(eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> = eff
 
     member _.Bind(Effect f: Effect<'R, 'E, 'A>, k: 'A -> Effect<'R, 'E, 'B>) : Effect<'R, 'E, 'B> =

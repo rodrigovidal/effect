@@ -270,8 +270,8 @@ module Effect =
             let usage = Effect(fun r ct -> let (Effect u) = useResource resource in u r ct)
             usage |> ensuring (release resource))
 
-    let ignore (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, unit> =
-        eff |> map (fun _ -> ())
+    let ignore (Effect g: Effect<'R, 'E, 'A>) : Effect<'R, 'E, unit> =
+        Effect(fun r ct -> Runtime.bindTask (Runtime.invoke g r ct) (fun _ -> Cached<'R, 'E>.UnitTask) Runtime.error)
 
     /// Runs f on each item in order, stopping at the first error. Linear in the length of the list.
     let forEach (items: 'A list) (f: 'A -> Effect<'R, 'E, 'B>) : Effect<'R, 'E, 'B list> =

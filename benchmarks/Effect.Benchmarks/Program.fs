@@ -56,6 +56,15 @@ type EffectOverheadBenchmarks() =
         |> Effect.run ()
         |> fun t -> t.Result
 
+    [<Benchmark(Description = "Effect CE for-loop 100x (trailing do!)")>]
+    member _.EffectCEForLoop() : Result<unit, string> =
+        effect {
+            for i in 1..100 do
+                do! Effect.ignore (Effect.succeed i)
+        }
+        |> Effect.run ()
+        |> fun t -> t.Result
+
     [<Benchmark(Description = "Raw Task with env passing")>]
     member _.RawTaskWithEnv() : Result<int, string> =
         let env = "test-env"
