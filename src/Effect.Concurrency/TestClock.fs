@@ -36,9 +36,14 @@ type TestClock() =
             if list.Count = 0 then sleepers.Remove(wakeTime) |> ignore
         | false, _ -> ()
 
-    /// Moves to the earliest wake time not after target and takes its sleepers, under the lock;
+    // Where the Advance and Set calls in progress are taking the clock; never behind
+    // currentTime. Advance adds to it under the lock, so concurrent calls and calls made by a
+    // woken sleeper all count, and the clock never goes backwards.
+    let mutable target = currentTime
+
+    /// Under the lock: moves to the earliest wake time not after target and takes its sleepers;
     /// or, when none is left, moves to target and returns no sleepers.
-    let stepTowards (target: DateTimeOffset) : ResizeArray<TaskCompletionSource<unit>> =
+    let nextDue () : ResizeArray<TaskCompletionSource<unit>> =
         lock lockObj (fun () ->
             if sleepers.Count > 0 && (Seq.head sleepers.Keys) <= target then
                 let wake = Seq.head sleepers.Keys
@@ -47,49 +52,56 @@ type TestClock() =
                 if wake > currentTime then currentTime <- wake
                 due
             else
-                currentTime <- target
+                if target > currentTime then currentTime <- target
                 ResizeArray())
 
     /// Wakes the sleepers one wake time after the other, up to target. They are woken after the
-    /// lock is released, so a woken sleeper can sleep again, and that new sleep is taken into
-    /// account by the next step if it is due by target.
-    let moveTo (update: DateTimeOffset -> DateTimeOffset) =
-        let target = lock lockObj (fun () -> update currentTime)
-        let mutable go = true
+    /// lock is released, so a woken sleeper can sleep again (or advance the clock), and that is
+    /// taken into account by the next step. .NET only resumes an awaiter inline on a thread with
+    /// no SynchronizationContext, so the caller's context (a UI's, a test runner's) is set aside
+    /// while waking them.
+    let drain () =
+        let context = SynchronizationContext.Current
+        SynchronizationContext.SetSynchronizationContext null
 
-        while go do
-            let due = stepTowards target
+        try
+            let mutable go = true
 
-            if due.Count = 0 then
-                go <- false
-            else
-                for tcs in due do
-                    tcs.TrySetResult(()) |> ignore
+            while go do
+                let due = nextDue ()
 
-    /// Sleeps for duration of virtual time. Timeout.InfiniteTimeSpan waits until cancelled.
-    /// Like Task.Delay, a negative duration (other than infinite) or one longer than about 49.7
-    /// days throws ArgumentOutOfRangeException right away, so code behaves the same on the test
-    /// clock and on the real one.
+                if due.Count = 0 then
+                    go <- false
+                else
+                    for tcs in due do
+                        tcs.TrySetResult(()) |> ignore
+        finally
+            SynchronizationContext.SetSynchronizationContext context
+
+    /// Sleeps for duration of virtual time, with the rules of Task.Delay, so code behaves the
+    /// same on the test clock and on the real one: the duration is truncated to whole
+    /// milliseconds, -1 ms (Timeout.InfiniteTimeSpan) waits until cancelled, and any other
+    /// negative value, or one over about 49.7 days, throws ArgumentOutOfRangeException right away.
     let sleepFor (duration: TimeSpan) (ct: CancellationToken) : Task =
-        if duration <> Timeout.InfiniteTimeSpan
-           && (duration < TimeSpan.Zero || duration.TotalMilliseconds > float UInt32.MaxValue - 1.0) then
+        let ms = int64 duration.TotalMilliseconds
+
+        if ms < -1L || ms > int64 UInt32.MaxValue - 1L then
             raise (ArgumentOutOfRangeException(nameof duration, duration, "The duration must be infinite, or between zero and about 49.7 days."))
 
         task {
             // Like Task.Delay: an already-cancelled sleep is cancelled, even with no time to wait.
             ct.ThrowIfCancellationRequested()
             let tcs = TaskCompletionSource<unit>()
-            let forever = duration = Timeout.InfiniteTimeSpan
+            let forever = ms = -1L
 
-            // A wake time that is not in the future is due now. Like Task.Delay, a duration is
-            // counted in whole milliseconds, so one under 1 ms is no wait at all. A sleep forever
-            // is never registered: no Advance can reach it.
+            // A wake time that is not in the future is due now. A sleep forever is never
+            // registered: no Advance can reach it.
             let wake =
                 lock lockObj (fun () ->
                     if forever then
                         DateTimeOffset.MaxValue
                     else
-                        let whole = TimeSpan.FromMilliseconds(Math.Floor duration.TotalMilliseconds)
+                        let whole = TimeSpan.FromMilliseconds(float ms)
 
                         let wake =
                             if whole >= DateTimeOffset.MaxValue - currentTime then DateTimeOffset.MaxValue
@@ -127,11 +139,29 @@ type TestClock() =
     member this.SleepTimeSpan(duration: TimeSpan) : Effect<'R, 'E, unit> =
         Clock.sleep duration |> Clock.withClock this
 
-    member _.Advance(duration: TimeSpan) = moveTo (fun now -> now.Add(duration))
+    /// Moves the clock forward by duration, waking the sleepers due on the way. Advance calls
+    /// add up, including concurrent ones and ones made by a woken sleeper. A negative duration
+    /// throws ArgumentOutOfRangeException: the clock never goes backwards.
+    member _.Advance(duration: TimeSpan) =
+        if duration < TimeSpan.Zero then
+            raise (ArgumentOutOfRangeException(nameof duration, duration, "The clock cannot go backwards."))
 
-    member _.AdvanceByMillis(ms: int) = moveTo (fun now -> now.AddMilliseconds(float ms))
+        lock lockObj (fun () -> target <- target.Add(duration))
+        drain ()
 
-    member _.Set(time: DateTimeOffset) = moveTo (fun _ -> time)
+    /// Advance by ms milliseconds.
+    member this.AdvanceByMillis(ms: int) = this.Advance(TimeSpan.FromMilliseconds(float ms))
+
+    /// Moves the clock forward to time, waking the sleepers due on the way. A time before Now
+    /// throws ArgumentOutOfRangeException: the clock never goes backwards.
+    member _.Set(time: DateTimeOffset) =
+        lock lockObj (fun () ->
+            if time < currentTime then
+                raise (ArgumentOutOfRangeException(nameof time, time, "The clock cannot go backwards."))
+
+            target <- time)
+
+        drain ()
 
     member _.PendingSleepCount =
         lock lockObj (fun () -> sleepers.Values |> Seq.sumBy (fun list -> list.Count))

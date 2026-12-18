@@ -1,6 +1,7 @@
 namespace Eff
 
 open System
+open System.Collections.Concurrent
 open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
@@ -15,6 +16,68 @@ type FiberStatus<'E, 'A> =
     | Interrupted
     /// The fiber hit a defect: an unexpected exception.
     | Died of exn
+
+/// A token source linked to a parent token, for a combinator or fiber that runs effects on its
+/// token. Fibers forked on that token are its children, and they must stay children of the
+/// parent token after the owner ends: disposing a linked source unlinks it from the parent. So
+/// Dispose only marks the owner as done, and the source is disposed (unlinked) once the owner is
+/// done and every fiber forked on its token has ended. A long-lived parent token still sheds the
+/// registration of every combinator and fiber that is over.
+[<Sealed>]
+type internal LinkedSource private (cts: CancellationTokenSource) =
+    static let live = ConcurrentDictionary<CancellationToken, LinkedSource>()
+    let token = cts.Token
+    let gate = obj ()
+    let mutable children = 0
+    let mutable ownerDone = false
+    let mutable disposed = false
+
+    member _.Source = cts
+    member _.Token = token
+    member _.IsCancellationRequested = cts.IsCancellationRequested
+    member _.Cancel() = cts.Cancel()
+
+    member private _.DisposeIfOver() =
+        if ownerDone && children = 0 && not disposed then
+            disposed <- true
+            live.TryRemove(token) |> ignore
+            cts.Dispose()
+
+    member private this.TryAddChild() =
+        lock gate (fun () ->
+            if disposed then
+                false
+            else
+                children <- children + 1
+                true)
+
+    member private this.RemoveChild() =
+        lock gate (fun () ->
+            children <- children - 1
+            this.DisposeIfOver())
+
+    /// The owner is done with the source.
+    member this.Dispose() =
+        lock gate (fun () ->
+            ownerDone <- true
+            this.DisposeIfOver())
+
+    interface IDisposable with
+        member this.Dispose() = this.Dispose()
+
+    static member Create(parent: CancellationToken) : LinkedSource =
+        let source = new LinkedSource(CancellationTokenSource.CreateLinkedTokenSource(parent))
+        live.[source.Token] <- source
+        source
+
+    /// Records child, a fiber started on parent, so the source of parent (if it is one) stays
+    /// linked until child ends.
+    static member TrackChild(parent: CancellationToken, child: Task) =
+        match live.TryGetValue(parent) with
+        | true, source when source.TryAddChild() ->
+            child.ContinueWith((fun (_: Task) -> source.RemoveChild()), TaskContinuationOptions.ExecuteSynchronously)
+            |> ignore
+        | _ -> ()
 
 type Fiber<'E, 'A> =
     { Task: Task<Result<'A, 'E>>
@@ -129,15 +192,17 @@ module EffectConcurrency =
     /// Starts f on the thread pool. The fiber's token source is linked to parentCt, so cancelling
     /// the parent interrupts the fiber; it is released as soon as the fiber finishes.
     let private start (f: 'R -> CancellationToken -> Task<Result<'A, 'E>>) (r: 'R) (parentCt: CancellationToken) : Fiber<'E, 'A> =
-        let cts = CancellationTokenSource.CreateLinkedTokenSource(parentCt)
-        let fiberTask = TaskHelper.runAsync (fun () -> f r cts.Token) cts.Token
-        // Disposing a linked source unregisters it from the parent token, so a long-lived parent
-        // doesn't accumulate registrations from finished fibers.
-        fiberTask.ContinueWith((fun (_: Task) -> cts.Dispose()), TaskContinuationOptions.ExecuteSynchronously)
+        let source = LinkedSource.Create parentCt
+        let fiberTask = TaskHelper.runAsync (fun () -> f r source.Token) source.Token
+        // The fiber stays a child of parentCt's owner even after that owner ends, and its own
+        // source is unlinked from parentCt (so a long-lived parent doesn't accumulate
+        // registrations) once the fiber and the fibers it forked have ended.
+        LinkedSource.TrackChild(parentCt, fiberTask)
+        fiberTask.ContinueWith((fun (_: Task) -> source.Dispose()), TaskContinuationOptions.ExecuteSynchronously)
         |> ignore
 
         { Task = fiberTask
-          CancellationSource = cts }
+          CancellationSource = source.Source }
 
     /// Forks eff with the given environment. The fiber is a child of the current effect: it is
     /// interrupted when the current effect is cancelled. Use forkDaemon for a fiber that outlives it.
@@ -166,7 +231,7 @@ module EffectConcurrency =
 
         Effect(fun r ct ->
             task {
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                use cts = LinkedSource.Create ct
                 let task1 = TaskHelper.runAsync (fun () -> f1 r cts.Token) CancellationToken.None
                 let task2 = TaskHelper.runAsync (fun () -> f2 r cts.Token) CancellationToken.None
 
@@ -212,7 +277,7 @@ module EffectConcurrency =
                     invalidArg (nameof effects) "raceFirst needs at least one effect"
 
                 let ctsList =
-                    effects |> List.map (fun _ -> CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    effects |> List.map (fun _ -> LinkedSource.Create ct)
 
                 try
                     let tasks =
@@ -247,7 +312,7 @@ module EffectConcurrency =
                 if effects.IsEmpty then
                     invalidArg (nameof effects) "raceAll needs at least one effect"
 
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                use cts = LinkedSource.Create ct
 
                 let pending =
                     effects
@@ -296,7 +361,7 @@ module EffectConcurrency =
                 task {
                     let inputs = List.toArray items
                     let results = Array.zeroCreate<'B> inputs.Length
-                    use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                    use cts = LinkedSource.Create ct
 
                     let next = ref -1
                     let stopped = ref 0
@@ -365,7 +430,7 @@ module EffectConcurrency =
                 // Created before the work starts, so an invalid duration throws with nothing running.
                 let delay = Clock.current().Sleep(duration, timerCts.Token)
 
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                use cts = LinkedSource.Create ct
                 let work = TaskHelper.runAsync (fun () -> f r cts.Token) CancellationToken.None
 
                 let! completed = Task.WhenAny(work :> Task, delay)
@@ -408,7 +473,7 @@ module EffectConcurrency =
         : Effect<'R, 'E, 'B> =
         Effect(fun r ct ->
             task {
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                use cts = LinkedSource.Create ct
 
                 let childTasks =
                     children

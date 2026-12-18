@@ -60,6 +60,8 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 - **Queue wraps Channel<T>**: `System.Threading.Channels` under the hood for performance.
 - **Push-based Stream**: `Stream<'R,'E,'A>` uses an emit callback for natural backpressure. `emit` returns `Task<bool>` ("want more?"): early termination (`take`, `takeWhile`, `runHead`, an error in `mapEffect`) returns `false` instead of cancelling. The token means only real cancellation, and producers end with `OperationCanceledException`, never a partial `Ok`. Synchronous producer loops yield every 1024 items so an infinite stream can't block its caller.
 - **Time goes through `Clock`** (Core.fs): `Effect.sleep`, schedule delays, `timeout` and `Stream.throttle` wait on `Clock.current()`, an `AsyncLocal` set by `Clock.withClock` (so it flows to forked fibers). Never call `Task.Delay` directly in a combinator; `TestClock` implements `IClock`.
+- **`Effect.run` drops the caller's SynchronizationContext** while it starts the effect, so the library's continuations run on the thread pool (as with `ConfigureAwait(false)`); awaiting the returned task still resumes the caller on its context.
+- **Linked token sources go through `LinkedSource`** (Fiber.fs), not `CancellationTokenSource.CreateLinkedTokenSource`: disposing a linked source unlinks it from its parent, which would orphan the fibers forked on its token, so `LinkedSource` is only unlinked once its owner and those fibers have all ended.
 - **Opaque concurrent types**: `Ref`, `Deferred`, `Queue` are classes with private state to prevent bypassing thread-safety.
 
 ## File Compile Order (F# requires explicit ordering)

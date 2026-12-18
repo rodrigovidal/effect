@@ -49,6 +49,20 @@ module internal Runtime =
         else
             Task.Run<Result<'A, 'E>>(fun () -> f r ct)
 
+    /// invoke, without the caller's SynchronizationContext: the entry point of Effect.run.
+    let start (f: 'R -> CancellationToken -> Task<Result<'A, 'E>>) (r: 'R) (ct: CancellationToken) : Task<Result<'A, 'E>> =
+        let context = SynchronizationContext.Current
+
+        if isNull context then
+            invoke f r ct
+        else
+            SynchronizationContext.SetSynchronizationContext null
+
+            try
+                invoke f r ct
+            finally
+                SynchronizationContext.SetSynchronizationContext context
+
     /// Builds the effect with f, then runs it, with the same guarantees as invoke.
     let invokeDelayed (f: unit -> Effect<'R, 'E, 'A>) (r: 'R) (ct: CancellationToken) : Task<Result<'A, 'E>> =
         if RuntimeHelpers.TryEnsureSufficientExecutionStack() then
@@ -287,11 +301,15 @@ module Effect =
     let isCancelled<'R, 'E> : Effect<'R, 'E, bool> =
         Effect(fun _ ct -> Task.FromResult(Ok ct.IsCancellationRequested: Result<bool, 'E>))
 
+    /// Runs the effect. It starts without the caller's SynchronizationContext, so its own
+    /// continuations run on the thread pool (as with ConfigureAwait(false)) and never need the
+    /// caller's thread; awaiting the returned Task still resumes the caller on its context.
     let run (env: 'R) (Effect f) : Task<Result<'A, 'E>> =
-        Runtime.invoke f env CancellationToken.None
+        Runtime.start f env CancellationToken.None
 
+    /// run, with a token that cancels the effect.
     let runWithCancellation (env: 'R) (ct: CancellationToken) (Effect f) : Task<Result<'A, 'E>> =
-        Runtime.invoke f env ct
+        Runtime.start f env ct
 
     let map (f: 'A -> 'B) (Effect g) : Effect<'R, 'E, 'B> =
         Effect(fun r ct -> Runtime.bindTask (Runtime.invoke g r ct) (fun a -> Runtime.ok (f a)) Runtime.error)

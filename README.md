@@ -400,7 +400,7 @@ Delays are capped at `Schedule.longestDelay` (about 49 days, the most `Task.Dela
 | `Semaphore` | `make`, `withPermit`, `withPermits`, `available` (waiters served in order) |
 | `Hub` | `bounded`, `unbounded`, `publish`, `subscribe` (scoped), `subscriberCount`; `Subscription.take`, `Subscription.poll` |
 | `Stream` | `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `map`, `filter`, `flatMap`, `take`, `drop`, `grouped`, `throttle`, `merge`, `mergeAll`, `choose`, `dropWhile`, `takeUntil`, `distinctUntilChanged`, `zipWithIndex`, `zip`, `zipWith`, `buffer`, `mapEffectPar`, `catchAll`, `ensuring`, `acquireRelease`, `fromHub`, `runCollect`, `runForEach`, `runFold`, `runDrain` |
-| `TestClock` | An `IClock` for `Clock.withClock`: `Advance`, `AdvanceByMillis`, `Set`, `Now`, `PendingSleepCount`, `WaitForSleepers`, and `Sleep`/`SleepTimeSpan` to sleep on it directly |
+| `TestClock` | An `IClock` for `Clock.withClock`: `Advance`, `AdvanceByMillis`, `Set` (only forward; concurrent calls add up), `Now`, `PendingSleepCount`, `WaitForSleepers`, and `Sleep`/`SleepTimeSpan` to sleep on it directly |
 | Combinators | `zipPar` (the first failure cancels the other), `forEachPar` / `collectAllPar` (bounded parallelism), `raceAll` (first success), `raceFirst` (first result), `timeout`, `supervised` (children are cancelled and awaited when the parent ends) |
 
 ### Platform

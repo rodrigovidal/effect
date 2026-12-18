@@ -661,7 +661,8 @@ module Stream =
 
     /// Runs every stream at the same time, emitting their items as they come, one at a time.
     /// The first stream to fail (typed error or defect) cancels the others; when the consumer
-    /// stops, all of them are cancelled. Every stream has ended before mergeAll returns.
+    /// stops, all of them are cancelled, and a typed error that comes after that is ignored (as
+    /// with take), though a defect never is. Every stream has ended before mergeAll returns.
     /// Items are handed to the consumer one at a time, so a consumer that waits, while handling an
     /// item, for something another merged stream only produces after emitting, deadlocks.
     let mergeAll (streams: Stream<'R, 'E, 'A> list) : Stream<'R, 'E, 'A> =
@@ -672,8 +673,10 @@ module Stream =
             Stream(fun r ct emit ->
                 task {
                     use gate = new SemaphoreSlim(1, 1)
-                    use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                    use cts = LinkedSource.Create ct
                     let stopped = ref false
+                    // Set when the consumer wants no more items.
+                    let consumerStopped = ref false
                     let failureLock = obj ()
                     let failure: Choice<Result<unit, 'E>, exn> voption ref = ref ValueNone
 
@@ -689,6 +692,7 @@ module Stream =
 
                                     if not wantsMore then
                                         // The consumer is done: stop every stream.
+                                        Volatile.Write(&consumerStopped.contents, true)
                                         Volatile.Write(&stopped.contents, true)
                                         cts.Cancel()
 
@@ -705,7 +709,7 @@ module Stream =
                             let isFailure =
                                 match outcome with
                                 | Choice1Of2(Ok()) -> false
-                                | Choice1Of2(Error _) -> true
+                                | Choice1Of2(Error _) -> not (Volatile.Read(&consumerStopped.contents))
                                 // A stream we cancelled ourselves ends with OperationCanceledException: not a failure.
                                 | Choice2Of2 ex -> not (ex :? OperationCanceledException && cts.IsCancellationRequested)
 
@@ -786,7 +790,7 @@ module Stream =
                 if capacity < 1 then
                     raise (ArgumentOutOfRangeException(nameof capacity, capacity, "A buffer needs a capacity of at least 1."))
 
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                use cts = LinkedSource.Create ct
                 let reader, producer = startProducer stream r cts.Token capacity
                 let mutable stoppedEarly = false
 
@@ -837,11 +841,12 @@ module Stream =
     /// Ends as soon as either stream ends; the other is cancelled and awaited, and its unpaired
     /// items are dropped. A failure of either stream is never hidden: a defect wins over a typed
     /// error, and the stream that ended the zip wins between two of a kind. A stream ending
-    /// with the cancellation zip asked for is not a failure.
+    /// with the cancellation zip asked for is not a failure. When the consumer stops, a typed
+    /// error that comes after that is ignored (as with take), though a defect never is.
     let zipWith (f: 'A -> 'B -> 'C) (left: Stream<'R, 'E, 'A>) (right: Stream<'R, 'E, 'B>) : Stream<'R, 'E, 'C> =
         Stream(fun r ct emit ->
             task {
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                use cts = LinkedSource.Create ct
                 let leftReader, leftProducer = startProducer left r cts.Token 1
                 let rightReader, rightProducer = startProducer right r cts.Token 1
                 // Which stream ended the zip: None when the consumer stopped it.
@@ -900,8 +905,8 @@ module Stream =
                 match consumed, defect, error with
                 | Choice2Of2 ex, _, _ -> return rethrow ex
                 | Choice1Of2(), Some ex, _ -> return rethrow ex
-                | Choice1Of2(), None, Some e -> return Error e
-                | Choice1Of2(), None, None ->
+                | Choice1Of2(), None, Some e when endedLeft.IsSome -> return Error e
+                | Choice1Of2(), None, _ ->
                     ct.ThrowIfCancellationRequested()
                     return Ok()
             })
@@ -913,15 +918,16 @@ module Stream =
     /// Like mapEffect, with up to maxParallel items processed at once, on the thread pool.
     /// Results are emitted in the order of the items. The first item to fail (typed error or
     /// defect), whatever its position, cancels the others and ends the stream with its failure;
-    /// when the consumer stops, the items in flight are cancelled too. Every item started has
-    /// ended before the stream does.
+    /// a defect of the upstream or the consumer wins over a typed error. When the consumer stops,
+    /// the items in flight are cancelled too, and a typed error of theirs is ignored (as with
+    /// take), though a defect never is. Every item started has ended before the stream does.
     let mapEffectPar (maxParallel: int) (f: 'A -> Effect<'R, 'E, 'B>) (Stream run) : Stream<'R, 'E, 'B> =
         Stream(fun r ct emit ->
             task {
                 if maxParallel < 1 then
                     raise (ArgumentOutOfRangeException(nameof maxParallel, maxParallel, "At least one item must run at a time."))
 
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                use cts = LinkedSource.Create ct
                 let inFlight = Collections.Generic.Queue<Task<'B voption>>()
                 let failureLock = obj ()
                 let failure: Choice<'E, exn> voption ref = ref ValueNone
@@ -950,8 +956,10 @@ module Stream =
                                 return ValueNone
                         })
 
-                // Set when the consumer says it wants no more items.
+                // Set when nothing more is to be emitted.
                 let stopped = ref false
+                // Set when the consumer says it wants no more items.
+                let consumerStopped = ref false
 
                 /// Waits for the oldest item and emits its result: false to stop.
                 let emitOldest () =
@@ -962,6 +970,7 @@ module Stream =
 
                             if not wantsMore then
                                 stopped.Value <- true
+                                consumerStopped.Value <- true
 
                             return wantsMore
                         | ValueNone ->
@@ -1002,11 +1011,20 @@ module Stream =
                     let! _ = t
                     ()
 
+                // Ending with the cancellation of cts: ours, or the caller's.
+                let isCancellation (ex: exn) =
+                    ex :? OperationCanceledException && cts.IsCancellationRequested
+
                 match failure.Value, outcome with
-                | ValueSome(Choice1Of2 e), _ -> return Error e
                 | ValueSome(Choice2Of2 ex), _ -> return rethrow ex
-                | ValueNone, Choice2Of2 ex -> return rethrow ex
-                | ValueNone, Choice1Of2 upstream ->
+                | _, Choice2Of2 ex when not (isCancellation ex) -> return rethrow ex
+                | ValueSome(Choice1Of2 e), _ when not consumerStopped.Value -> return Error e
+                | _, Choice1Of2 upstream ->
                     ct.ThrowIfCancellationRequested()
                     return upstream
+                | _, Choice2Of2 ex ->
+                    ct.ThrowIfCancellationRequested()
+                    // Our cancellation after an item failed: that failure is reported above
+                    // unless the consumer had stopped, and then there is nothing to report.
+                    if consumerStopped.Value then return Ok() else return rethrow ex
             })
