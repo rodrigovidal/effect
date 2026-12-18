@@ -37,7 +37,7 @@ let getUser (id: int) : Effect<IAppEnv, AppError, User> =
         let! log = Service.logger
         let! repo = Service.userRepo
         log.Info $"Looking up user {id}..."
-        let! user = repo.FindById id |> Effect.fromTaskResult
+        let! user = Effect.fromTaskResult (fun () -> repo.FindById id)
         log.Info $"Found user: {user.Name}"
         return user
     }

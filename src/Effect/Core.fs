@@ -94,30 +94,17 @@ module Effect =
     let fail (e: 'E) : Effect<'R, 'E, 'A> =
         Effect(fun _ _ -> Task.FromResult(Error e))
 
-    /// Wraps a Task that is already running. The effect cannot re-run it: every run awaits the
-    /// same Task, so side effects happen once, even before the effect runs.
-    [<Obsolete("fromTask wraps a Task that has already started, so running the effect again does not re-run it. Use Effect.fromTaskFn (fun () -> ...) for a lazy, re-runnable effect, or Effect.tryCatchTask to also turn exceptions into typed errors.")>]
-    let fromTask (t: Task<'A>) : Effect<'R, 'E, 'A> =
-        Effect(fun _ _ ->
-            task {
-                let! a = t
-                return (Ok a: Result<'A, 'E>)
-            })
-
-    /// Wraps a Task<Result>. Like any Task, it is already running when passed in: call it inside
-    /// an effect { } block, or use fromTaskResultFn, so each run of the effect starts it again.
-    let fromTaskResult (t: Task<Result<'A, 'E>>) : Effect<'R, 'E, 'A> =
-        Effect(fun _ _ -> t)
-
-    /// Lazily starts a Task on every run of the effect. Exceptions are defects: they propagate.
-    let fromTaskFn (f: unit -> Task<'A>) : Effect<'R, 'E, 'A> =
+    /// Starts a Task on every run of the effect. Exceptions are defects: they propagate.
+    /// Use tryCatchTask to turn them into typed errors instead.
+    let fromTask (f: unit -> Task<'A>) : Effect<'R, 'E, 'A> =
         Effect(fun _ _ ->
             task {
                 let! a = f ()
                 return (Ok a: Result<'A, 'E>)
             })
 
-    let fromTaskResultFn (f: unit -> Task<Result<'A, 'E>>) : Effect<'R, 'E, 'A> =
+    /// Starts a Task<Result> on every run of the effect.
+    let fromTaskResult (f: unit -> Task<Result<'A, 'E>>) : Effect<'R, 'E, 'A> =
         Effect(fun _ _ -> f ())
 
     /// Runs a synchronous function on every run of the effect, turning any exception it throws

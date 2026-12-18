@@ -49,7 +49,7 @@ type IAppEnv =
 let getUser id : Effect<IAppEnv, AppError, User> =
     effect {
         let! env = Effect.env<IAppEnv, AppError>
-        let! user = env.Db.FindById id |> Effect.fromTaskResult
+        let! user = Effect.fromTaskResult (fun () -> env.Db.FindById id)
         return user
     }
 

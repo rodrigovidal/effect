@@ -1,8 +1,5 @@
 module Eff.Tests.CoreTests
 
-// fromTask is obsolete; its test is kept to cover the eager behaviour until it is removed.
-#nowarn "44"
-
 open System.Threading.Tasks
 open Xunit
 open Eff
@@ -169,10 +166,10 @@ let ``zip short-circuits on second error`` () =
     }
 
 [<Fact>]
-let ``fromTask wraps a Task value (obsolete)`` () =
+let ``fromTask wraps a Task value`` () =
     task {
         let! result =
-            Effect.fromTask (Task.FromResult 42)
+            Effect.fromTask (fun () -> Task.FromResult 42)
             |> Effect.run ()
 
         Assert.Equal(Ok 42, result)
@@ -182,19 +179,19 @@ let ``fromTask wraps a Task value (obsolete)`` () =
 let ``fromTaskResult wraps a Task<Result>`` () =
     task {
         let! result =
-            Effect.fromTaskResult (Task.FromResult(Error NotFound))
+            Effect.fromTaskResult (fun () -> Task.FromResult(Error NotFound))
             |> Effect.run ()
 
         Assert.Equal(Error NotFound, result)
     }
 
 [<Fact>]
-let ``fromTaskFn defers task creation`` () =
+let ``fromTask defers task creation and re-runs it on every run`` () =
     task {
         let mutable callCount = 0
 
         let eff =
-            Effect.fromTaskFn (fun () ->
+            Effect.fromTask (fun () ->
                 callCount <- callCount + 1
                 Task.FromResult 42)
 
@@ -208,12 +205,12 @@ let ``fromTaskFn defers task creation`` () =
     }
 
 [<Fact>]
-let ``fromTaskResultFn defers task creation`` () =
+let ``fromTaskResult defers task creation`` () =
     task {
         let mutable callCount = 0
 
         let eff =
-            Effect.fromTaskResultFn (fun () ->
+            Effect.fromTaskResult (fun () ->
                 callCount <- callCount + 1
                 Task.FromResult(Ok "hello": Result<string, TestError>))
 

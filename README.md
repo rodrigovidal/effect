@@ -6,7 +6,7 @@ Typed, composable effects for F#.
 let getUser (id: int) : Effect<IAppEnv, AppError, User> =
     effect {
         let! repo = Service.userRepo
-        let! user = repo.FindById id |> Effect.fromTaskResult
+        let! user = Effect.fromTaskResult (fun () -> repo.FindById id)
         return user
     }
 ```
@@ -112,7 +112,7 @@ type IAppEnv =
 let getUser id : Effect<IAppEnv, AppError, User> =
     effect {
         let! env = Effect.env<IAppEnv, AppError>
-        let! user = env.Db.FindById id |> Effect.fromTaskResult
+        let! user = Effect.fromTaskResult (fun () -> env.Db.FindById id)
         return user
     }
 
@@ -282,10 +282,8 @@ let! result = resultTask    // Ok "done"
 | `tap` / `tapError` | Side effects without changing value |
 | `forEach` / `collectAll` | Traverse lists in order, stopping at the first error |
 | `sleep` / `sleepTimeSpan` | Cancellation-aware delay |
-| `fromTaskFn` / `fromTaskResultFn` | Wrap a Task, started again on every run |
-| `fromTaskResult` | Wrap a `Task<Result>` that is already running (use inside `effect { }`) |
+| `fromTask` / `fromTaskResult` | Wrap a function returning a Task; it is called again on every run |
 | `tryCatch` / `tryCatchTask` | Turn exceptions from a function or Task into typed errors |
-| `fromTask` | *Obsolete*: wraps a Task that is already running; use `fromTaskFn` |
 | `isCancelled` | Check cancellation status |
 | `run` / `runWithCancellation` | Execute at the edge |
 

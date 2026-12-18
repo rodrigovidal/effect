@@ -59,7 +59,7 @@ let ``effect CE accesses environment`` () =
         let eff =
             effect {
                 let! env = Effect.env<IAppEnv, AppError>
-                let! user = env.UserRepo.FindById 1 |> Effect.fromTaskResult
+                let! user = Effect.fromTaskResult (fun () -> env.UserRepo.FindById 1)
                 return user
             }
 
@@ -82,7 +82,7 @@ let ``effect CE handles errors from services`` () =
         let eff =
             effect {
                 let! env = Effect.env<IAppEnv, AppError>
-                let! user = env.UserRepo.FindById 999 |> Effect.fromTaskResult
+                let! user = Effect.fromTaskResult (fun () -> env.UserRepo.FindById 999)
                 return user
             }
 

@@ -113,27 +113,6 @@ let ``deep recursion through flatMap does not overflow the stack`` () =
     }
 
 // ---------------------------------------------------------------------------
-// Lazy task wrapping: re-running an effect re-runs the side effect
-// ---------------------------------------------------------------------------
-
-[<Fact>]
-let ``fromTaskFn re-runs the task on every run`` () =
-    task {
-        let mutable calls = 0
-
-        let eff: Effect<unit, SafetyError, int> =
-            Effect.fromTaskFn (fun () ->
-                calls <- calls + 1
-                Task.FromResult calls)
-
-        let! first = Effect.run () eff
-        let! second = Effect.run () eff
-
-        Assert.Equal(Ok 1, first)
-        Assert.Equal(Ok 2, second)
-    }
-
-// ---------------------------------------------------------------------------
 // Converting exceptions into typed errors
 // ---------------------------------------------------------------------------
 
