@@ -17,6 +17,11 @@ type Prog =
     /// The finalizer never hangs: it runs with a token that is never cancelled.
     | Ensuring of Prog * finalizer: Spec
     | AcquireUseRelease of acquire: Spec * useIt: Prog * release: Spec
+    /// Effect.scoped with Scope.acquireRelease: the same contract as AcquireUseRelease.
+    | Scoped of acquire: Spec * useIt: Prog * release: Spec
+    /// Semaphore.withPermit on a semaphore of its own: the same contract as the program, except
+    /// that an already-cancelled one never starts.
+    | Permit of Prog
     | Retry of times: int * attempts: Spec list
     | Repeat of times: int * runs: Spec list
     | ZipPar of Prog * Prog
@@ -25,6 +30,8 @@ type Prog =
     | Timeout of ms: int * Prog
     | Supervised of children: Prog list * parent: Prog
     | ForEachPar of maxParallel: int * Prog list
+    /// Stream.mapEffectPar over the programs: the same contract as ForEachPar.
+    | MapEffectPar of maxParallel: int * Prog list
     | MergeAll of Prog list
 
 /// What a program may end with, according to the library's documented semantics.
@@ -171,11 +178,23 @@ let rec compile (tracker: Tracker) (nextId: int ref) (prog: Prog) : Effect<unit,
           OnCancel = onCancel
           DieIds = (if finSpec.Outcome = Die then mp.DieIds.Add finId else mp.DieIds) }
 
-    | AcquireUseRelease(acqSpec, useProg, relSpec) ->
+    | Permit p ->
+        let eff, m = compile tracker nextId p
+        let semaphore = (Semaphore.make 1 |> Effect.run ()).Result |> Result.defaultWith (fun () -> failwith "unreachable")
+        // Already cancelled: it doesn't wait for a permit, so the program never runs.
+        Semaphore.withPermit semaphore eff, { m with PreCancelled = Set.singleton X }
+
+    | AcquireUseRelease(acqSpec, useProg, relSpec)
+    | Scoped(acqSpec, useProg, relSpec) ->
         let acquire, acqId = leaf acqSpec
         let effUse, mu = compile tracker nextId useProg
         let relEff, relId = leaf relSpec
-        let eff = Effect.acquireUseRelease acquire (fun _ -> effUse) (fun _ -> relEff |> Effect.map ignore)
+        let release _ = relEff |> Effect.map ignore
+
+        let eff =
+            match prog with
+            | Scoped _ -> Effect.scoped (fun scope -> Scope.acquireRelease acquire release scope |> Effect.flatMap (fun _ -> effUse))
+            | _ -> Effect.acquireUseRelease acquire (fun _ -> effUse) release
 
         // Once acquired, it behaves as ensuring with the release as finalizer.
         let afterAcquire (o: Expected) =
@@ -347,6 +366,7 @@ let rec compile (tracker: Tracker) (nextId: int ref) (prog: Prog) : Effect<unit,
           DieIds = (childModels |> List.map (fun m -> m.DieIds) |> Set.unionMany) + mParent.DieIds }
 
     | ForEachPar(_, ps)
+    | MapEffectPar(_, ps)
     | MergeAll ps ->
         let compiled = ps |> List.map (compile tracker nextId)
         let effs = compiled |> List.map fst
@@ -361,7 +381,8 @@ let rec compile (tracker: Tracker) (nextId: int ref) (prog: Prog) : Effect<unit,
 
         let mayHang =
             match prog with
-            | ForEachPar(maxParallel, ps) when maxParallel < ps.Length -> someHang
+            | ForEachPar(maxParallel, ps)
+            | MapEffectPar(maxParallel, ps) when maxParallel < ps.Length -> someHang
             | _ -> someHang && noneMustFail
 
         let outcomes =
@@ -372,6 +393,8 @@ let rec compile (tracker: Tracker) (nextId: int ref) (prog: Prog) : Effect<unit,
         let eff =
             match prog with
             | ForEachPar(maxParallel, _) -> EffectConcurrency.forEachPar maxParallel effs id |> Effect.map List.sum
+            | MapEffectPar(maxParallel, _) ->
+                Stream.fromList effs |> Stream.mapEffectPar maxParallel id |> Stream.runFold 0 (+)
             | _ ->
                 effs
                 |> List.map Stream.fromEffect

@@ -107,6 +107,21 @@ let report =
 
 `Effect.ensuring cleanup eff` runs `cleanup` after `eff` however it ends.
 
+For several resources, open a scope: everything added to it is released, newest first, when the effect ends, however it ends.
+
+```fsharp
+let copy =
+    Effect.scoped (fun scope -> effect {
+        let! source = Scope.acquireDisposable (openRead "in.txt") scope
+        let! target = Scope.acquireDisposable (openWrite "out.txt") scope
+        do! Scope.addFinalizer (log "copy finished") scope
+        return! copyAll source target
+    })
+// closes target, then source, then logs
+```
+
+Every finalizer runs even when one fails. A finalizer that throws makes the scope throw (an `AggregateException` when several do); otherwise the first typed error of a finalizer fails an effect that succeeded.
+
 ### Retry with schedules
 
 ```fsharp
@@ -200,6 +215,26 @@ let program =
         return ()
     }
 
+// Semaphore: at most 5 calls to the API at once, from anywhere in the program
+let program =
+    effect {
+        let! limit = Semaphore.make 5
+        let call id = fetchUser id |> Semaphore.withPermit limit
+        return! EffectConcurrency.forEachPar 100 userIds call
+    }
+
+// Hub: every subscriber gets every message, in the same order
+let program =
+    effect {
+        let! hub = Hub.bounded<unit, AppError, Event> 64
+        return! Effect.scoped (fun scope -> effect {
+            let! events = Hub.subscribe scope hub   // unsubscribed when the scope closes
+            do! Hub.publish (UserCreated 1) hub
+            return! Subscription.take events
+        })
+    }
+// or, as a stream: Stream.fromHub hub
+
 // Stream: lazy async sequences with backpressure
 let program =
     Stream.range 1 100
@@ -208,6 +243,13 @@ let program =
     |> Stream.take 10
     |> Stream.runCollect
     |> Effect.run ()
+
+// Up to 8 downloads at once, results in input order; downloads run up to 32 ahead of saving
+let program =
+    Stream.fromList urls
+    |> Stream.mapEffectPar 8 download
+    |> Stream.buffer 32
+    |> Stream.runForEachEffect save
 
 // Timeout
 let withTimeout =
@@ -316,6 +358,7 @@ clock.Advance(TimeSpan.FromSeconds 1.0) // runs it right away
 | `zipWith` / `flatten` / `tapEffect` | Combine, flatten, run an effect on the value and keep it |
 | `onlyIf` / `unless` | Run a unit effect conditionally |
 | `unit` | The effect that succeeds with `()` |
+| `scoped` | Open a `Scope`, close it when the effect ends |
 | `zip` | Combine two effects |
 | `provide` | Eliminate environment |
 | `orElse` | Fallback on error |
@@ -331,6 +374,10 @@ clock.Advance(TimeSpan.FromSeconds 1.0) // runs it right away
 ### Schedule module
 
 `once`, `recurs`, `spaced`, `spacedN`, `exponential`, `exponentialN`, `maxRetries`, `maxDelay`, `jitter`, `whileInput`, `untilInput`
+
+### Scope module
+
+`acquireRelease`, `acquireDisposable`, `addFinalizer` (inside `Effect.scoped`)
 
 ### Clock module
 
@@ -350,7 +397,9 @@ Delays are capped at `Schedule.longestDelay` (about 49 days, the most `Task.Dela
 | `Ref` | `make`, `get`, `set`, `update`, `modify`, `getAndSet`, `updateAndGet` |
 | `Deferred` | `make`, `succeed`, `fail`, `await`, `poll`, `state` |
 | `Queue` | `bounded`, `unbounded`, `put`, `take`, `offer`, `poll`, `size`, `isEmpty`, `isFull` |
-| `Stream` | `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `map`, `filter`, `flatMap`, `take`, `drop`, `grouped`, `throttle`, `merge`, `mergeAll`, `runCollect`, `runForEach`, `runFold`, `runDrain` |
+| `Semaphore` | `make`, `withPermit`, `withPermits`, `available` (waiters served in order) |
+| `Hub` | `bounded`, `unbounded`, `publish`, `subscribe` (scoped), `subscriberCount`; `Subscription.take`, `Subscription.poll` |
+| `Stream` | `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `map`, `filter`, `flatMap`, `take`, `drop`, `grouped`, `throttle`, `merge`, `mergeAll`, `choose`, `dropWhile`, `takeUntil`, `distinctUntilChanged`, `zipWithIndex`, `zip`, `zipWith`, `buffer`, `mapEffectPar`, `catchAll`, `ensuring`, `acquireRelease`, `fromHub`, `runCollect`, `runForEach`, `runFold`, `runDrain` |
 | `TestClock` | An `IClock` for `Clock.withClock`: `Advance`, `AdvanceByMillis`, `Set`, `Now`, `PendingSleepCount`, `WaitForSleepers`, and `Sleep`/`SleepTimeSpan` to sleep on it directly |
 | Combinators | `zipPar` (the first failure cancels the other), `forEachPar` / `collectAllPar` (bounded parallelism), `raceAll` (first success), `raceFirst` (first result), `timeout`, `supervised` (children are cancelled and awaited when the parent ends) |
 

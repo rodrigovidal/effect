@@ -26,6 +26,7 @@ let private matrix () : Prog list =
     [ for a in leaves do
           yield Map a
           yield Fold a
+          yield Permit a
 
           for b in leaves do
               yield FlatMap(a, b)
@@ -36,6 +37,8 @@ let private matrix () : Prog list =
               yield RaceFirst [ a; b ]
               yield ForEachPar(1, [ a; b ])
               yield ForEachPar(2, [ a; b ])
+              yield MapEffectPar(1, [ a; b ])
+              yield MapEffectPar(2, [ a; b ])
               yield MergeAll [ a; b ]
               yield Supervised([ a ], b)
 
@@ -49,6 +52,7 @@ let private matrix () : Prog list =
           for u in leaves do
               for rel in syncSpecs |> List.filter (fun s -> s.Outcome <> Hang) do
                   yield AcquireUseRelease(acq, u, rel)
+                  yield Scoped(acq, u, rel)
 
       for times in 0..2 do
           for first in syncSpecs do
@@ -120,8 +124,10 @@ let rec private progGen (depth: int) : Gen<Prog> =
                   let! acq = syncSpecGen
                   let! u = sub
                   let! rel = finalizerGen
-                  return AcquireUseRelease(acq, u, rel)
+                  let! scoped = Gen.elements [ true; false ]
+                  return if scoped then Scoped(acq, u, rel) else AcquireUseRelease(acq, u, rel)
                  }
+              1, Gen.map Permit sub
               1, gen {
                   let! times = Gen.choose (0, 3)
                   let! n = Gen.choose (1, 3)
@@ -135,6 +141,7 @@ let rec private progGen (depth: int) : Gen<Prog> =
               1, Gen.map2 (fun ms a -> Timeout(ms, a)) (Gen.elements [ 1; 10; 30 ]) sub
               1, Gen.map2 (fun cs p -> Supervised(cs, p)) some sub
               1, Gen.map2 (fun n ps -> ForEachPar(n, ps)) (Gen.choose (1, 3)) some
+              1, Gen.map2 (fun n ps -> MapEffectPar(n, ps)) (Gen.choose (1, 3)) some
               1, Gen.map MergeAll some ]
 
 /// Smaller programs to try when one fails: its sub-programs.
@@ -148,6 +155,8 @@ let rec private shrinkProg (prog: Prog) : seq<Prog> =
         | Fold p
         | Ensuring(p, _)
         | AcquireUseRelease(_, p, _)
+        | Scoped(_, p, _)
+        | Permit p
         | Timeout(_, p) -> yield p
         | FlatMap(a, b)
         | CatchAll(a, b)
@@ -158,6 +167,7 @@ let rec private shrinkProg (prog: Prog) : seq<Prog> =
         | RaceAll ps
         | RaceFirst ps
         | ForEachPar(_, ps)
+        | MapEffectPar(_, ps)
         | MergeAll ps -> yield! ps
         | Supervised(cs, p) ->
             yield p

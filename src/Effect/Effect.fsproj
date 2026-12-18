@@ -21,6 +21,7 @@
   <ItemGroup>
     <Compile Include="Core.fs" />
     <Compile Include="Builder.fs" />
+    <Compile Include="Scope.fs" />
     <Compile Include="Schedule.fs" />
   </ItemGroup>
 

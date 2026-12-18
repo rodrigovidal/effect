@@ -64,8 +64,8 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 
 ## File Compile Order (F# requires explicit ordering)
 
-- **Effect:** Core.fs -> Builder.fs -> Schedule.fs
-- **Effect.Concurrency:** Fiber.fs -> Ref.fs -> Deferred.fs -> Queue.fs -> Stream.fs -> TestClock.fs
+- **Effect:** Core.fs -> Builder.fs -> Scope.fs -> Schedule.fs
+- **Effect.Concurrency:** Fiber.fs -> Ref.fs -> Deferred.fs -> Semaphore.fs -> Queue.fs -> Hub.fs -> Stream.fs -> TestClock.fs
 - **Effect.Platform:** PlatformError.fs -> HttpClient.fs -> FileSystem.fs -> Console.fs
 
 ## Module Naming Conventions
@@ -75,7 +75,8 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 - Concurrency: `EffectConcurrency.fork`, `EffectConcurrency.zipPar`, `EffectConcurrency.raceAll` (first success), `EffectConcurrency.raceFirst` (first result)
 - Fiber operations: `Fiber.join`, `Fiber.interrupt`, `Fiber.await`
 - Forked fibers are children: `fork`/`forkEffect` link the fiber's token to the parent's, so cancelling the parent interrupts them. `forkDaemon` is the detached variant.
-- Data structures: `Ref.make`, `Queue.bounded`, `Deferred.await`, `Stream.fromList`
+- Data structures: `Ref.make`, `Queue.bounded`, `Deferred.await`, `Semaphore.withPermit`, `Hub.subscribe`, `Stream.fromList`
+- Resources: `Effect.scoped (fun scope -> ...)` with `Scope.acquireRelease`. The `Scope` type is in Core.fs (so `Effect.scoped` can use `ensuring`), its operations in Scope.fs.
 - Platform: `Http.fromHttpClient`, `FileSystem.live`, `Console.testConsole`
 - Platform service interfaces (`IHttpClient`, `IFileSystem`, `IConsole`) have methods generic in `'R`, so they bind inside an `effect { }` with any environment. Cancellation of the caller's token always propagates; only a real `HttpClient` timeout becomes `HttpError.Timeout`.
 

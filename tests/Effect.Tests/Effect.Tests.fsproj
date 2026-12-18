@@ -12,6 +12,7 @@
     <Compile Include="TypeInferenceTests.fs" />
     <Compile Include="CombinatorTests.fs" />
     <Compile Include="CoreAdditionsTests.fs" />
+    <Compile Include="ScopeTests.fs" />
     <Compile Include="ScheduleTests.fs" />
     <Compile Include="SafetyTests.fs" />
     <Compile Include="ResourceTests.fs" />

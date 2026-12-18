@@ -3,6 +3,7 @@ namespace Eff
 open System
 open System.Runtime.ExceptionServices
 open System.Threading
+open System.Threading.Channels
 open System.Threading.Tasks
 
 /// A lazy, push-based async sequence with typed errors, environment, and cancellation.
@@ -340,6 +341,92 @@ module Stream =
                 | Error e -> return Error(f e)
             })
 
+    /// The items f maps to Some, mapped.
+    let choose (f: 'A -> 'B option) (Stream run) : Stream<'R, 'E, 'B> =
+        Stream(fun r ct emit ->
+            run r ct (fun a ->
+                match f a with
+                | Some b -> emit b
+                | None -> more))
+
+    /// Skips items while predicate holds, then emits the rest, the first non-matching one included.
+    let dropWhile (predicate: 'A -> bool) (Stream run) : Stream<'R, 'E, 'A> =
+        Stream(fun r ct emit ->
+            let dropping = ref true
+
+            run r ct (fun a ->
+                if dropping.Value && predicate a then
+                    more
+                else
+                    dropping.Value <- false
+                    emit a))
+
+    /// Emits items up to and including the first one that satisfies predicate, then stops.
+    let takeUntil (predicate: 'A -> bool) (Stream run) : Stream<'R, 'E, 'A> =
+        Stream(fun r ct emit ->
+            run r ct (fun a ->
+                task {
+                    let! wantsMore = emit a
+                    return wantsMore && not (predicate a)
+                }))
+
+    /// Drops items equal to the one just before them.
+    let distinctUntilChanged (Stream run) : Stream<'R, 'E, 'A> when 'A: equality =
+        Stream(fun r ct emit ->
+            let last = ref ValueNone
+
+            run r ct (fun a ->
+                match last.Value with
+                | ValueSome previous when previous = a -> more
+                | _ ->
+                    last.Value <- ValueSome a
+                    emit a))
+
+    /// Pairs each item with its position, from 0.
+    let zipWithIndex (Stream run) : Stream<'R, 'E, 'A * int64> =
+        Stream(fun r ct emit ->
+            let index = ref -1L
+
+            run r ct (fun a ->
+                index.Value <- index.Value + 1L
+                emit (a, index.Value)))
+
+    /// After a typed error, continues with the stream handler builds from it. The items emitted
+    /// before the error stay emitted. Defects and cancellation propagate.
+    let catchAll (handler: 'E1 -> Stream<'R, 'E2, 'A>) (Stream run) : Stream<'R, 'E2, 'A> =
+        Stream(fun r ct emit ->
+            task {
+                match! run r ct emit with
+                | Ok() -> return Ok()
+                | Error e ->
+                    let (Stream recover) = handler e
+                    return! recover r ct emit
+            })
+
+    /// Runs finalizer when the stream ends, however it ends: completed, stopped early by its
+    /// consumer, failed, threw or cancelled. Follows the rules of Effect.ensuring.
+    let ensuring (finalizer: Effect<'R, 'E, unit>) (Stream run) : Stream<'R, 'E, 'A> =
+        Stream(fun r ct emit ->
+            let (Effect g) = Effect.ensuring finalizer (Effect(fun r ct -> run r ct emit))
+            g r ct)
+
+    /// Acquires a resource, emits the items of the stream use builds from it, and releases the
+    /// resource when that stream ends, however it ends. If acquire fails, the stream fails with
+    /// its error and nothing is released. Follows the rules of Effect.acquireUseRelease.
+    let acquireRelease
+        (acquire: Effect<'R, 'E, 'A>)
+        (release: 'A -> Effect<'R, 'E, unit>)
+        (useResource: 'A -> Stream<'R, 'E, 'B>)
+        : Stream<'R, 'E, 'B> =
+        Stream(fun r ct emit ->
+            let using resource =
+                Effect(fun r ct ->
+                    let (Stream run) = useResource resource
+                    run r ct emit)
+
+            let (Effect g) = Effect.acquireUseRelease acquire using release
+            g r ct)
+
     let tap (f: 'A -> unit) (stream: Stream<'R, 'E, 'A>) : Stream<'R, 'E, 'A> =
         stream
         |> map (fun a ->
@@ -525,6 +612,32 @@ module Stream =
                 return (Ok(): Result<unit, 'E>)
             })
 
+    /// The items published to the hub while the stream runs: it subscribes when it starts and
+    /// unsubscribes when it ends. Ends when the consumer stops; runs until cancelled otherwise.
+    let fromHub (hub: Hub<'A>) : Stream<'R, 'E, 'A> =
+        Stream(fun _ ct emit ->
+            task {
+                let subscription = hub.Subscribe()
+
+                try
+                    let reader = subscription.Reader
+                    let mutable go = true
+                    let mutable steps = 0
+
+                    while go do
+                        let! item = reader.ReadAsync(ct)
+                        let! wantsMore = emit item
+                        go <- wantsMore
+                        steps <- steps + 1
+
+                        if steps % YieldEvery = 0 then
+                            do! Task.Yield()
+
+                    return (Ok(): Result<unit, 'E>)
+                finally
+                    subscription.Unsubscribe()
+            })
+
     let toQueue (queue: Queue<'A>) (Stream run) : Effect<'R, 'E, unit> =
         Effect(fun r ct ->
             run r ct (fun a ->
@@ -612,3 +725,246 @@ module Stream =
     /// Runs both streams at the same time; see mergeAll.
     let merge (s1: Stream<'R, 'E, 'A>) (s2: Stream<'R, 'E, 'A>) : Stream<'R, 'E, 'A> = mergeAll [ s1; s2 ]
 
+
+    // ── Concurrent transforms ───────────────────────────────────
+
+    /// Runs a stream on the thread pool, writing its items to a channel of capacity items.
+    /// The returned task never throws: it gives the stream's outcome, and the channel is
+    /// completed when the stream ends.
+    let private startProducer
+        (Stream run: Stream<'R, 'E, 'A>)
+        (r: 'R)
+        (token: CancellationToken)
+        (capacity: int)
+        : ChannelReader<'A> * Task<Choice<Result<unit, 'E>, exn>> =
+        let channel =
+            Channel.CreateBounded<'A>(
+                BoundedChannelOptions(capacity, FullMode = BoundedChannelFullMode.Wait, SingleReader = true, SingleWriter = true)
+            )
+
+        let producer =
+            Task.Run<Choice<Result<unit, 'E>, exn>>(fun () ->
+                task {
+                    let! outcome =
+                        attempt (fun () ->
+                            run r token (fun a ->
+                                task {
+                                    do! channel.Writer.WriteAsync(a, token)
+                                    return true
+                                }))
+
+                    channel.Writer.TryComplete() |> ignore
+                    return outcome
+                })
+
+        channel.Reader, producer
+
+    /// The outcome of a producer, as the outcome of the stream reading it.
+    let private outcomeOf (outcome: Choice<Result<unit, 'E>, exn>) : Result<unit, 'E> =
+        match outcome with
+        | Choice1Of2 result -> result
+        | Choice2Of2 ex -> rethrow ex
+
+    /// Lets the upstream run ahead of the consumer by up to capacity items, on the thread pool:
+    /// a slow consumer no longer slows the producer down until the buffer is full. The items
+    /// emitted before a failure are all delivered before it. When the consumer stops, the
+    /// upstream is cancelled and awaited.
+    let buffer (capacity: int) (stream: Stream<'R, 'E, 'A>) : Stream<'R, 'E, 'A> =
+        Stream(fun r ct emit ->
+            task {
+                if capacity < 1 then
+                    raise (ArgumentOutOfRangeException(nameof capacity, capacity, "A buffer needs a capacity of at least 1."))
+
+                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                let reader, producer = startProducer stream r cts.Token capacity
+                let mutable stoppedEarly = false
+
+                let! consumed =
+                    attempt (fun () ->
+                        task {
+                            let mutable go = true
+                            let mutable steps = 0
+
+                            while go do
+                                let! available = reader.WaitToReadAsync(ct)
+
+                                if not available then
+                                    go <- false
+                                else
+                                    match reader.TryRead() with
+                                    | true, item ->
+                                        let! wantsMore = emit item
+
+                                        if not wantsMore then
+                                            stoppedEarly <- true
+                                            go <- false
+
+                                        steps <- steps + 1
+
+                                        if steps % YieldEvery = 0 then
+                                            do! Task.Yield()
+                                    | false, _ -> ()
+
+                            return ()
+                        })
+
+                if stoppedEarly || consumed.IsChoice2Of2 then
+                    cts.Cancel()
+
+                let! outcome = producer
+
+                match consumed with
+                | Choice2Of2 ex -> return rethrow ex
+                | Choice1Of2() when stoppedEarly -> return Ok()
+                | Choice1Of2() -> return outcomeOf outcome
+            })
+
+    /// Pairs the items of two streams, run at the same time, and combines each pair with f.
+    /// Ends as soon as either stream ends, with that stream's outcome; the other is cancelled
+    /// and awaited, and its unpaired items are dropped.
+    let zipWith (f: 'A -> 'B -> 'C) (left: Stream<'R, 'E, 'A>) (right: Stream<'R, 'E, 'B>) : Stream<'R, 'E, 'C> =
+        Stream(fun r ct emit ->
+            task {
+                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                let leftReader, leftProducer = startProducer left r cts.Token 1
+                let rightReader, rightProducer = startProducer right r cts.Token 1
+                // Which stream ended the zip: None when the consumer stopped it.
+                let mutable ended = None
+
+                let! consumed =
+                    attempt (fun () ->
+                        task {
+                            let mutable go = true
+
+                            while go do
+                                let! hasLeft = leftReader.WaitToReadAsync(ct)
+
+                                if not hasLeft then
+                                    ended <- Some leftProducer
+                                    go <- false
+                                else
+                                    let! hasRight = rightReader.WaitToReadAsync(ct)
+
+                                    if not hasRight then
+                                        ended <- Some rightProducer
+                                        go <- false
+                                    else
+                                        let _, a = leftReader.TryRead()
+                                        let _, b = rightReader.TryRead()
+                                        let! wantsMore = emit (f a b)
+                                        go <- wantsMore
+
+                            return ()
+                        })
+
+                cts.Cancel()
+                let! _ = leftProducer
+                let! _ = rightProducer
+
+                match consumed, ended with
+                | Choice2Of2 ex, _ -> return rethrow ex
+                | Choice1Of2(), Some producer -> return outcomeOf producer.Result
+                | Choice1Of2(), None -> return Ok()
+            })
+
+    /// Pairs the items of two streams; see zipWith.
+    let zip (left: Stream<'R, 'E, 'A>) (right: Stream<'R, 'E, 'B>) : Stream<'R, 'E, 'A * 'B> =
+        zipWith (fun a b -> a, b) left right
+
+    /// Like mapEffect, with up to maxParallel items processed at once, on the thread pool.
+    /// Results are emitted in the order of the items. The first item to fail (typed error or
+    /// defect), whatever its position, cancels the others and ends the stream with its failure;
+    /// when the consumer stops, the items in flight are cancelled too. Every item started has
+    /// ended before the stream does.
+    let mapEffectPar (maxParallel: int) (f: 'A -> Effect<'R, 'E, 'B>) (Stream run) : Stream<'R, 'E, 'B> =
+        Stream(fun r ct emit ->
+            task {
+                if maxParallel < 1 then
+                    raise (ArgumentOutOfRangeException(nameof maxParallel, maxParallel, "At least one item must run at a time."))
+
+                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                let inFlight = Collections.Generic.Queue<Task<'B voption>>()
+                let failureLock = obj ()
+                let failure: Choice<'E, exn> voption ref = ref ValueNone
+
+                let fail (why: Choice<'E, exn>) =
+                    lock failureLock (fun () ->
+                        if failure.Value.IsNone then
+                            failure.Value <- ValueSome why)
+
+                    cts.Cancel()
+
+                /// Runs one item; ValueNone when it failed or was cancelled.
+                let start (Effect g) : Task<'B voption> =
+                    Task.Run<'B voption>(fun () ->
+                        task {
+                            match! attempt (fun () -> g r cts.Token) with
+                            | Choice1Of2(Ok b) -> return ValueSome b
+                            | Choice1Of2(Error e) ->
+                                fail (Choice1Of2 e)
+                                return ValueNone
+                            // Cancelled by us (another item failed, the consumer stopped) or by
+                            // the caller: not a failure of its own.
+                            | Choice2Of2(:? OperationCanceledException) when cts.IsCancellationRequested -> return ValueNone
+                            | Choice2Of2 ex ->
+                                fail (Choice2Of2 ex)
+                                return ValueNone
+                        })
+
+                // Set when the consumer says it wants no more items.
+                let stopped = ref false
+
+                /// Waits for the oldest item and emits its result: false to stop.
+                let emitOldest () =
+                    task {
+                        match! inFlight.Dequeue() with
+                        | ValueSome b ->
+                            let! wantsMore = emit b
+
+                            if not wantsMore then
+                                stopped.Value <- true
+
+                            return wantsMore
+                        | ValueNone -> return false
+                    }
+
+                let! outcome =
+                    attempt (fun () ->
+                        task {
+                            let! upstream =
+                                run r cts.Token (fun a ->
+                                    task {
+                                        inFlight.Enqueue(start (f a))
+
+                                        if inFlight.Count < maxParallel then
+                                            return failure.Value.IsNone
+                                        else
+                                            return! emitOldest ()
+                                    })
+
+                            // The upstream may have ended because the consumer stopped: then the
+                            // items still in flight are cancelled below, not emitted.
+                            let mutable go = not stopped.Value
+
+                            while go && inFlight.Count > 0 do
+                                let! wantsMore = emitOldest ()
+                                go <- wantsMore
+
+                            return upstream
+                        })
+
+                // Whatever happened, nothing may outlive the stream. start never throws.
+                cts.Cancel()
+
+                for t in inFlight do
+                    let! _ = t
+                    ()
+
+                match failure.Value, outcome with
+                | ValueSome(Choice1Of2 e), _ -> return Error e
+                | ValueSome(Choice2Of2 ex), _ -> return rethrow ex
+                | ValueNone, Choice2Of2 ex -> return rethrow ex
+                | ValueNone, Choice1Of2 upstream ->
+                    ct.ThrowIfCancellationRequested()
+                    return upstream
+            })

@@ -100,6 +100,70 @@ module internal Runtime =
 
     let inline error (e: 'E) : Task<Result<'A, 'E>> = Task.FromResult(Error e)
 
+/// A place to register finalizers that run when the scope closes, in the reverse order of
+/// registration. Effect.scoped opens one around an effect and closes it when the effect ends,
+/// however it ends. Add resources to it with the Scope module (Scope.acquireRelease).
+///
+/// Closing runs every finalizer, even when earlier ones fail, with a token that is not cancelled.
+/// If any finalizer throws, closing throws: that exception alone, or an AggregateException of
+/// all of them. Otherwise the first typed error of a finalizer, in the order they ran, is the
+/// result.
+[<Sealed>]
+type Scope<'R, 'E> internal () =
+    let gate = obj ()
+    let finalizers = Collections.Generic.Stack<unit -> Task<Result<unit, 'E>>>()
+    let mutable closed = false
+
+    /// Registers a finalizer; false if the scope is already closed.
+    member internal _.TryAdd(finalizer: unit -> Task<Result<unit, 'E>>) : bool =
+        lock gate (fun () ->
+            if closed then
+                false
+            else
+                finalizers.Push finalizer
+                true)
+
+    /// Whether the scope has been closed.
+    member _.IsClosed = lock gate (fun () -> closed)
+
+    /// Runs the finalizers, newest first. Closing again does nothing.
+    member internal _.Close() : Task<Result<unit, 'E>> =
+        let toRun =
+            lock gate (fun () ->
+                if closed then
+                    [||]
+                else
+                    closed <- true
+                    let all = finalizers.ToArray() // newest first
+                    finalizers.Clear()
+                    all)
+
+        if toRun.Length = 0 then
+            Task.FromResult(Ok())
+        else
+            task {
+                let mutable firstError = None
+                let exceptions = ResizeArray<exn>()
+
+                for finalizer in toRun do
+                    try
+                        match! finalizer () with
+                        | Ok() -> ()
+                        | Error e -> if firstError.IsNone then firstError <- Some e
+                    with ex ->
+                        exceptions.Add ex
+
+                if exceptions.Count = 1 then
+                    ExceptionDispatchInfo.Capture(exceptions.[0]).Throw()
+
+                if exceptions.Count > 1 then
+                    raise (AggregateException(exceptions))
+
+                match firstError with
+                | Some e -> return Error e
+                | None -> return Ok()
+            }
+
 /// The source of time for sleep, schedules, timeouts and throttling. Tests swap in a virtual
 /// clock (TestClock in Effect.Concurrency) with Clock.withClock, so time-based code runs
 /// instantly and deterministically.
@@ -398,6 +462,17 @@ module Effect =
                     return Unchecked.defaultof<_>
                 | Choice2Of2 ex, Choice2Of2 finEx -> return raise (AggregateException(ex, finEx))
             })
+
+    /// Opens a scope, runs the effect use builds from it, then closes the scope: every resource
+    /// added to it is released, newest first, however the effect ends (success, typed error,
+    /// defect, cancellation). Closing follows the rules of ensuring, with the scope's finalizers
+    /// as the finalizer (see Scope).
+    let scoped (useScope: Scope<'R, 'E> -> Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> =
+        Effect(fun r ct ->
+            let scope = Scope<'R, 'E>()
+            let body = Effect(fun r ct -> Runtime.invokeDelayed (fun () -> useScope scope) r ct)
+            let (Effect run) = ensuring (Effect(fun _ _ -> scope.Close())) body
+            run r ct)
 
     /// Acquires a resource, uses it, and always releases it, even when the use fails, throws or is
     /// cancelled. If acquire fails, nothing is used or released. Release follows the rules of ensuring.

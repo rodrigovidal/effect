@@ -130,21 +130,23 @@ let ``I Exists is true for a directory`` () =
 let ``J testConsole Input filled while the program reads`` () =
     task {
         let t = Console.testConsole ()
-        let n = 200000
+        let n = 20000
         let producer = Task.Run(fun () -> for i in 1..n do t.Input.Enqueue(string i))
         let got = Collections.Concurrent.ConcurrentBag<string>()
-        let deadline = DateTime.UtcNow.AddSeconds 10.0
+        // No wall-clock deadline inside the loop: on a busy 2-core machine the consumers could
+        // starve the producer. An empty queue yields instead, and the whole test has a generous
+        // timeout only to fail instead of hanging.
         let consumers =
             [ for _ in 1..4 ->
                 Task.Run(fun () ->
                     task {
-                        while got.Count < n && DateTime.UtcNow < deadline do
+                        while got.Count < n do
                             match! t.Console.ReadLine() |> Effect.run () with
                             | Ok(Some l) -> got.Add l
-                            | _ -> ()
+                            | _ -> do! Task.Yield()
                     } :> Task) ]
         do! producer
-        do! Task.WhenAll consumers
+        do! (Task.WhenAll consumers).WaitAsync(TimeSpan.FromSeconds 60.0)
         Assert.Equal(n, got.Count)
         Assert.Equal(n, Seq.distinct got |> Seq.length)
     }

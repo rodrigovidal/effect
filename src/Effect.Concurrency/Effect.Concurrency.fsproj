@@ -22,7 +22,9 @@
     <Compile Include="Fiber.fs" />
     <Compile Include="Ref.fs" />
     <Compile Include="Deferred.fs" />
+    <Compile Include="Semaphore.fs" />
     <Compile Include="Queue.fs" />
+    <Compile Include="Hub.fs" />
     <Compile Include="Stream.fs" />
     <Compile Include="TestClock.fs" />
   </ItemGroup>
