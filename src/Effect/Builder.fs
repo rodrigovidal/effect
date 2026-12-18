@@ -17,7 +17,7 @@ type EffectBuilder() =
                     Runtime.invoke g r ct)
                 Runtime.error)
 
-    member _.Zero() : Effect<'R, 'E, unit> = Effect.succeed ()
+    member _.Zero() : Effect<'R, 'E, unit> = Cached<'R, 'E>.Unit
 
     member _.Delay(f: unit -> Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> =
         // The body is built on every run, so a recursive effect { } unfolds one step at a time.

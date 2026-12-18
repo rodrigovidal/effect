@@ -38,7 +38,7 @@ module Ref =
     /// Runs body under the Ref's lock. A re-entrant access from inside body (same thread, same
     /// Ref) fails instead of interleaving with the outer update, and exceptions from body become a
     /// faulted Task rather than a synchronous throw.
-    let private withLock (ref: Ref<'A>) (body: unit -> 'T) : Task<Result<'T, 'E>> =
+    let inline private withLock (ref: Ref<'A>) ([<InlineIfLambda>] body: unit -> 'T) : Task<Result<'T, 'E>> =
         if Monitor.IsEntered ref.Gate then
             Task.FromException<Result<'T, 'E>>(reentered ())
         else
@@ -48,7 +48,7 @@ module Ref =
                 Task.FromException<Result<'T, 'E>>(ex)
 
     /// Same as withLock for operations returning unit, without allocating on success.
-    let private withLockUnit (ref: Ref<'A>) (body: unit -> unit) : Task<Result<unit, 'E>> =
+    let inline private withLockUnit (ref: Ref<'A>) ([<InlineIfLambda>] body: unit -> unit) : Task<Result<unit, 'E>> =
         if Monitor.IsEntered ref.Gate then
             Task.FromException<Result<unit, 'E>>(reentered ())
         else

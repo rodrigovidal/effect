@@ -17,6 +17,13 @@ open System.Threading.Tasks
 [<Struct>]
 type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 'E>>)
 
+/// Allocation-free unit results, cached per environment and error type.
+type internal Cached<'R, 'E> private () =
+    static let unitTask: Task<Result<unit, 'E>> = Task.FromResult(Ok())
+    static let unitEffect: Effect<'R, 'E, unit> = Effect(fun _ _ -> unitTask)
+    static member UnitTask = unitTask
+    static member Unit = unitEffect
+
 /// Internal machinery shared by the combinators and the computation expression.
 module internal Runtime =
 
