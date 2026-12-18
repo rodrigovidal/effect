@@ -424,3 +424,129 @@ let ``buildAndRun with layer build error`` () =
         let! result = Layer.buildAndRun layer eff
         Assert.Equal(Error(BuildFailed "build-fail"), result)
     }
+
+// ---------------------------------------------------------------------------
+// Release safety: defects during build or release must not leak resources
+// ---------------------------------------------------------------------------
+
+/// A layer that records its release in log.
+let private tracked (log: System.Collections.Concurrent.ConcurrentQueue<string>) (name: string) : Layer<unit, LayerError, string> =
+    Layer.scoped (Effect.succeed name) (fun n ->
+        log.Enqueue $"release {n}"
+        task { () })
+
+/// A layer whose build throws instead of returning a typed error.
+let private throwingBuild<'RIn> : Layer<'RIn, LayerError, string> =
+    { Build = fun _ _ -> task { return failwith "build blew up" } }
+
+/// A layer whose release throws.
+let private throwingRelease (log: System.Collections.Concurrent.ConcurrentQueue<string>) (name: string) : Layer<unit, LayerError, string> =
+    Layer.scoped (Effect.succeed name) (fun n ->
+        log.Enqueue $"release {n}"
+        task { return failwith $"release {n} blew up" })
+
+[<Fact>]
+let ``compose releases the first layer when the second one throws while building`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        let layer = tracked log "first" |> Layer.compose throwingBuild
+
+        let! ex = Assert.ThrowsAsync<exn>(fun () -> Layer.build layer :> Task)
+
+        Assert.Equal("build blew up", ex.Message)
+        Assert.Equal<string list>([ "release first" ], List.ofSeq log)
+    }
+
+[<Fact>]
+let ``merge releases the first layer when the second one throws while building`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        let layer = Layer.merge (tracked log "first") throwingBuild
+
+        let! ex = Assert.ThrowsAsync<exn>(fun () -> Layer.build layer :> Task)
+
+        Assert.Equal("build blew up", ex.Message)
+        Assert.Equal<string list>([ "release first" ], List.ofSeq log)
+    }
+
+[<Fact>]
+let ``merged release keeps releasing when one release throws`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        let! built = Layer.build (Layer.merge (tracked log "first") (throwingRelease log "second"))
+
+        let release = match built with Ok(_, release) -> release | Error e -> failwithf "%A" e
+        let! ex = Assert.ThrowsAsync<exn>(fun () -> release ())
+
+        Assert.Equal("release second blew up", ex.Message)
+        Assert.Equal<string list>([ "release second"; "release first" ], List.ofSeq log)
+    }
+
+[<Fact>]
+let ``composed release reports every failing release`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        let first = throwingRelease log "first"
+        let second: Layer<string, LayerError, string> = Layer.scoped (Effect.succeed "second") (fun _ -> task { return failwith "release second blew up" })
+
+        let! built = Layer.build (first |> Layer.compose second)
+        let release = match built with Ok(_, release) -> release | Error e -> failwithf "%A" e
+
+        let! ex = Assert.ThrowsAsync<System.AggregateException>(fun () -> release ())
+
+        Assert.Equal<string list>(
+            [ "release second blew up"; "release first blew up" ],
+            [ for e in ex.InnerExceptions -> e.Message ])
+    }
+
+[<Fact>]
+let ``buildAndRun propagates the original exception, not an AggregateException`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        let failing: Effect<string, LayerError, int> = Effect(fun _ _ -> task { return invalidOp "kaboom" })
+
+        let! ex = Assert.ThrowsAsync<System.InvalidOperationException>(fun () -> Layer.buildAndRun (tracked log "env") failing :> Task)
+
+        Assert.Equal("kaboom", ex.Message)
+        Assert.Equal<string list>([ "release env" ], List.ofSeq log)
+    }
+
+[<Fact>]
+let ``buildAndRun propagates a release failure after a successful run`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+
+        let! ex =
+            Assert.ThrowsAsync<exn>(fun () ->
+                Layer.buildAndRun (throwingRelease log "env") (Effect.succeed 1: Effect<string, LayerError, int>) :> Task)
+
+        Assert.Equal("release env blew up", ex.Message)
+    }
+
+[<Fact>]
+let ``buildAndRunWithCancellation cancels the effect and still releases the layer`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        use cts = new System.Threading.CancellationTokenSource()
+
+        let running =
+            Layer.buildAndRunWithCancellation (tracked log "env") cts.Token (Effect.sleep 5000: Effect<string, LayerError, unit>)
+
+        do! Task.Delay 50
+        cts.Cancel()
+
+        let! _ = Assert.ThrowsAnyAsync<System.OperationCanceledException>(fun () -> running :> Task)
+        Assert.Equal<string list>([ "release env" ], List.ofSeq log)
+    }
+
+[<Fact>]
+let ``map releases the layer when the mapping function throws`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        let layer = tracked log "env" |> Layer.map (fun (_: string) -> (failwith "map blew up": int))
+
+        let! ex = Assert.ThrowsAsync<exn>(fun () -> Layer.build layer :> Task)
+
+        Assert.Equal("map blew up", ex.Message)
+        Assert.Equal<string list>([ "release env" ], List.ofSeq log)
+    }

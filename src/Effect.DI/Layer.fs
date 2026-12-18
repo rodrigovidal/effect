@@ -1,6 +1,7 @@
 namespace Eff
 
 open System
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 
@@ -8,6 +9,62 @@ type Layer<'RIn, 'E, 'ROut> =
     { Build: 'RIn -> CancellationToken -> Task<Result<'ROut * (unit -> Task<unit>), 'E>> }
 
 module Layer =
+
+    /// Runs f, capturing a synchronous or asynchronous exception as a value.
+    let private attempt (f: unit -> Task<'T>) : Task<Choice<'T, exn>> =
+        task {
+            try
+                let! value = f ()
+                return Choice1Of2 value
+            with ex ->
+                return Choice2Of2 ex
+        }
+
+    let private rethrow (ex: exn) : 'T =
+        ExceptionDispatchInfo.Capture(ex).Throw()
+        Unchecked.defaultof<'T>
+
+    /// Runs every release in order, even when one throws. A single failure is rethrown as is;
+    /// several become an AggregateException holding all of them.
+    let private releaseAll (releases: (unit -> Task<unit>) list) : Task<unit> =
+        task {
+            let errors = ResizeArray<exn>()
+
+            for release in releases do
+                match! attempt release with
+                | Choice1Of2() -> ()
+                | Choice2Of2 ex -> errors.Add ex
+
+            if errors.Count = 1 then
+                return rethrow errors.[0]
+            elif errors.Count > 1 then
+                return raise (AggregateException(errors))
+        }
+
+    /// After ex was thrown while building, releases what was already built, then rethrows ex
+    /// (or an AggregateException with ex and the release failure).
+    let private releaseAndRethrow (ex: exn) (release: unit -> Task<unit>) : Task<'T> =
+        task {
+            match! attempt release with
+            | Choice1Of2() -> return rethrow ex
+            | Choice2Of2 releaseEx -> return raise (AggregateException(ex, releaseEx))
+        }
+
+    /// Builds the next layer on top of an already-built one. If the next build fails or throws,
+    /// the built one is released; on success both are released together, newest first.
+    let private buildOnTop
+        (release1: unit -> Task<unit>)
+        (buildNext: unit -> Task<Result<'R2 * (unit -> Task<unit>), 'E>>)
+        (combine: 'R2 -> 'ROut)
+        : Task<Result<'ROut * (unit -> Task<unit>), 'E>> =
+        task {
+            match! attempt buildNext with
+            | Choice1Of2(Ok(r2, release2)) -> return Ok(combine r2, (fun () -> releaseAll [ release2; release1 ]))
+            | Choice1Of2(Error e) ->
+                do! release1 ()
+                return Error e
+            | Choice2Of2 ex -> return! releaseAndRethrow ex release1
+        }
 
     let fromEffect (eff: Effect<'RIn, 'E, 'ROut>) : Layer<'RIn, 'E, 'ROut> =
         { Build = fun rIn ct ->
@@ -43,7 +100,11 @@ module Layer =
         { Build = fun rIn ct ->
             task {
                 match! layer.Build rIn ct with
-                | Ok(rOut, release) -> return Ok(f rOut, release)
+                | Ok(rOut, release) ->
+                    // If f throws, release what was built before rethrowing.
+                    match! attempt (fun () -> Task.FromResult(f rOut)) with
+                    | Choice1Of2 mapped -> return Ok(mapped, release)
+                    | Choice2Of2 ex -> return! releaseAndRethrow ex release
                 | Error e -> return Error e
             } }
 
@@ -59,18 +120,7 @@ module Layer =
         { Build = fun rIn ct ->
             task {
                 match! first.Build rIn ct with
-                | Ok(rMid, release1) ->
-                    match! second.Build rMid ct with
-                    | Ok(rOut, release2) ->
-                        let combinedRelease () =
-                            task {
-                                do! release2 ()
-                                do! release1 ()
-                            }
-                        return Ok(rOut, combinedRelease)
-                    | Error e ->
-                        do! release1 ()
-                        return Error e
+                | Ok(rMid, release1) -> return! buildOnTop release1 (fun () -> second.Build rMid ct) id
                 | Error e -> return Error e
             } }
 
@@ -81,42 +131,34 @@ module Layer =
         { Build = fun rIn ct ->
             task {
                 match! layer1.Build rIn ct with
-                | Ok(r1, release1) ->
-                    match! layer2.Build rIn ct with
-                    | Ok(r2, release2) ->
-                        let combinedRelease () =
-                            task {
-                                do! release2 ()
-                                do! release1 ()
-                            }
-                        return Ok((r1, r2), combinedRelease)
-                    | Error e ->
-                        do! release1 ()
-                        return Error e
+                | Ok(r1, release1) -> return! buildOnTop release1 (fun () -> layer2.Build rIn ct) (fun r2 -> (r1, r2))
                 | Error e -> return Error e
             } }
 
     let build (layer: Layer<unit, 'E, 'ROut>) : Task<Result<'ROut * (unit -> Task<unit>), 'E>> =
         layer.Build () CancellationToken.None
 
-    let buildAndRun (layer: Layer<unit, 'E, 'R>) (eff: Effect<'R, 'E, 'A>) : Task<Result<'A, 'E>> =
+    let buildWithCancellation
+        (layer: Layer<unit, 'E, 'ROut>)
+        (ct: CancellationToken)
+        : Task<Result<'ROut * (unit -> Task<unit>), 'E>> =
+        layer.Build () ct
+
+    /// Builds the layer, runs eff with it, and always releases it, with the rules of
+    /// Effect.ensuring: the release runs after a success, a typed error, a defect or
+    /// cancellation, and the original exception propagates unwrapped.
+    let buildAndRunWithCancellation
+        (layer: Layer<unit, 'E, 'R>)
+        (ct: CancellationToken)
+        (eff: Effect<'R, 'E, 'A>)
+        : Task<Result<'A, 'E>> =
         task {
-            match! layer.Build () CancellationToken.None with
+            match! layer.Build () ct with
             | Ok(env, release) ->
-                let (Effect f) = eff
-                let mutable exn: exn option = None
-                let mutable result = Unchecked.defaultof<Result<'A, 'E>>
-
-                try
-                    let! r = f env CancellationToken.None
-                    result <- r
-                with ex ->
-                    exn <- Some ex
-
-                do! release ()
-
-                match exn with
-                | Some ex -> return raise (System.AggregateException(ex))
-                | None -> return result
+                let program = eff |> Effect.provide env |> Effect.ensuring (Effect.fromTask release)
+                return! Effect.runWithCancellation () ct program
             | Error e -> return Error e
         }
+
+    let buildAndRun (layer: Layer<unit, 'E, 'R>) (eff: Effect<'R, 'E, 'A>) : Task<Result<'A, 'E>> =
+        buildAndRunWithCancellation layer CancellationToken.None eff
