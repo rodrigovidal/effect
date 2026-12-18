@@ -1,6 +1,7 @@
 namespace Eff
 
 open System
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 
@@ -248,6 +249,78 @@ module EffectConcurrency =
                 | ValueNone, ValueSome e -> return Error e
                 | ValueNone, ValueNone -> return invalidOp "raceAll finished without a result"
             })
+
+    /// Runs f on every item with at most maxParallel effects running at once, on the thread
+    /// pool, and returns the results in input order. The first typed error cancels the effects
+    /// still running and becomes the result; items not started yet are skipped. A defect cancels
+    /// the others and propagates. Cancelling the parent cancels every running effect.
+    let forEachPar (maxParallel: int) (items: 'A list) (f: 'A -> Effect<'R, 'E, 'B>) : Effect<'R, 'E, 'B list> =
+        Effect(fun r ct ->
+            if maxParallel < 1 then
+                Task.FromException<Result<'B list, 'E>>(
+                    ArgumentOutOfRangeException(nameof maxParallel, maxParallel, "forEachPar needs maxParallel >= 1"))
+            elif items.IsEmpty then
+                Task.FromResult(Ok [])
+            else
+                task {
+                    let inputs = List.toArray items
+                    let results = Array.zeroCreate<'B> inputs.Length
+                    use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+
+                    let next = ref -1
+                    let stopped = ref 0
+                    // Written once, by the worker that flips stopped from 0 to 1.
+                    let outcome: Choice<'E, exn> option ref = ref None
+
+                    let stop (why: Choice<'E, exn>) =
+                        if Interlocked.CompareExchange(&stopped.contents, 1, 0) = 0 then
+                            outcome.Value <- Some why
+                            cts.Cancel()
+
+                    let worker () : Task<unit> =
+                        task {
+                            let mutable go = true
+
+                            while go do
+                                let i = Interlocked.Increment(&next.contents)
+
+                                if i >= inputs.Length || Volatile.Read(&stopped.contents) = 1 || cts.IsCancellationRequested then
+                                    go <- false
+                                else
+                                    try
+                                        let (Effect g) = f inputs.[i]
+
+                                        match! g r cts.Token with
+                                        | Ok b -> results.[i] <- b
+                                        | Error e ->
+                                            stop (Choice1Of2 e)
+                                            go <- false
+                                    with
+                                    | :? OperationCanceledException when cts.IsCancellationRequested -> go <- false
+                                    | ex ->
+                                        stop (Choice2Of2 ex)
+                                        go <- false
+                        }
+
+                    let workers =
+                        Array.init (min maxParallel inputs.Length) (fun _ ->
+                            TaskHelper.runAsync worker CancellationToken.None)
+
+                    let! _ = Task.WhenAll(workers)
+
+                    match outcome.Value with
+                    | Some(Choice2Of2 ex) ->
+                        ExceptionDispatchInfo.Capture(ex).Throw()
+                        return Unchecked.defaultof<_>
+                    | Some(Choice1Of2 e) -> return Error e
+                    | None ->
+                        ct.ThrowIfCancellationRequested()
+                        return Ok(List.ofArray results)
+                })
+
+    /// Runs the effects with at most maxParallel running at once; see forEachPar.
+    let collectAllPar (maxParallel: int) (effects: Effect<'R, 'E, 'A> list) : Effect<'R, 'E, 'A list> =
+        forEachPar maxParallel effects id
 
     let timeout (duration: TimeSpan) (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A option> =
         let (Effect f) = eff

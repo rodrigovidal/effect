@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <Compile Include="FiberTests.fs" />
+    <Compile Include="ParallelTests.fs" />
     <Compile Include="RefTests.fs" />
     <Compile Include="DeferredTests.fs" />
     <Compile Include="QueueTests.fs" />

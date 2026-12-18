@@ -198,6 +198,11 @@ let fastest =
 // The first result, success or failure
 let firstAnswer =
     EffectConcurrency.raceFirst [ server1; server2; server3 ]
+
+// Fetch every URL, at most 10 at a time; results keep the input order.
+// The first error cancels the requests still running.
+let pages =
+    EffectConcurrency.forEachPar 10 urls fetchPage
 ```
 
 ### Platform (Effect.Platform)
@@ -305,7 +310,7 @@ let! result = resultTask    // Ok "done"
 | `Queue` | `bounded`, `unbounded`, `put`, `take`, `offer`, `poll`, `size`, `isEmpty`, `isFull` |
 | `Stream` | `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `map`, `filter`, `flatMap`, `take`, `drop`, `grouped`, `throttle`, `merge`, `runCollect`, `runForEach`, `runFold`, `runDrain` |
 | `TestClock` | `Sleep`, `SleepTimeSpan`, `Advance`, `AdvanceByMillis`, `Set`, `WaitForSleepers` |
-| Combinators | `zipPar`, `raceAll` (first success), `raceFirst` (first result), `timeout`, `supervised` |
+| Combinators | `zipPar`, `forEachPar` / `collectAllPar` (bounded parallelism), `raceAll` (first success), `raceFirst` (first result), `timeout`, `supervised` |
 
 ### Platform
 
