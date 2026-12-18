@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 dotnet build                    # Build all projects
-dotnet test                     # Run all tests across 4 test projects (a few seconds)
+dotnet test                     # Run all tests across 5 test projects (under a minute)
 dotnet test --filter "FullyQualifiedName~CoreTests"  # Run a single test file
 dotnet pack --configuration Release --output ./nupkgs  # Create NuGet packages
 ```
@@ -101,5 +101,9 @@ let ``description of behavior`` () =
         Assert.Equal(Ok 42, result)
     }
 ```
+
+`tests/Effect.Contract.Tests` checks the combinators against a model of their documented semantics instead of hand-picked cases. Probes (`Probes.fs`) succeed, fail, die or hang, synchronously, after a yield, after a delay or ignoring cancellation, and track how many are still running. `Programs.fs` compiles a `Prog` tree to an effect plus the set of outcomes it may end with, both normally and when cancelled before it starts. The tests run an exhaustive matrix of every combinator over every pair of probes, random nested programs (FsCheck, `CONTRACT_MAX_TEST` sets the count, default 200), and random layer graphs (each resource released once, in reverse order). A violation is either a library bug or a wrong model: decide which from the docs before changing either. When a combinator's semantics change, update its model in `Programs.fs`.
+
+`tests/Effect.Tests/TypeInferenceTests.fs` holds unannotated `effect { }` shapes: if a builder change breaks inference, the build fails there.
 
 Interfaces are mocked inline with F# object expressions. Platform services have built-in test doubles (`Console.testConsole()`, `Http.fromHttpClient` with mock handler).

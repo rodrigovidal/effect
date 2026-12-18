@@ -33,6 +33,8 @@ Project("{F2A71F9B-5D33-465A-A702-920D77279786}") = "todo-api", "examples\todo-a
 EndProject
 Project("{F2A71F9B-5D33-465A-A702-920D77279786}") = "feed-aggregator", "examples\feed-aggregator\feed-aggregator.fsproj", "{32B5FEE0-3640-4558-A7C7-443F1ED13132}"
 EndProject
+Project("{F2A71F9B-5D33-465A-A702-920D77279786}") = "Effect.Contract.Tests", "tests\Effect.Contract.Tests\Effect.Contract.Tests.fsproj", "{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -187,6 +189,18 @@ Global
 		{32B5FEE0-3640-4558-A7C7-443F1ED13132}.Release|x64.Build.0 = Release|Any CPU
 		{32B5FEE0-3640-4558-A7C7-443F1ED13132}.Release|x86.ActiveCfg = Release|Any CPU
 		{32B5FEE0-3640-4558-A7C7-443F1ED13132}.Release|x86.Build.0 = Release|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Debug|x64.Build.0 = Debug|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Debug|x86.Build.0 = Debug|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Release|x64.ActiveCfg = Release|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Release|x64.Build.0 = Release|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Release|x86.ActiveCfg = Release|Any CPU
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -204,5 +218,6 @@ Global
 		{22A83793-7573-4E24-8496-74507BD71BE6} = {B36A84DF-456D-A817-6EDD-3EC3E7F6E11F}
 		{03991933-2E78-40F0-8343-9C34F459527B} = {B36A84DF-456D-A817-6EDD-3EC3E7F6E11F}
 		{32B5FEE0-3640-4558-A7C7-443F1ED13132} = {B36A84DF-456D-A817-6EDD-3EC3E7F6E11F}
+		{A9F69D6D-FF35-4A4B-AE7D-B45535D98F4A} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 	EndGlobalSection
 EndGlobal

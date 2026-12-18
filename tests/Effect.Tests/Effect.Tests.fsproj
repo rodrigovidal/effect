@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="CoreTests.fs" />
     <Compile Include="BuilderTests.fs" />
+    <Compile Include="TypeInferenceTests.fs" />
     <Compile Include="CombinatorTests.fs" />
     <Compile Include="ScheduleTests.fs" />
     <Compile Include="SafetyTests.fs" />
