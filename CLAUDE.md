@@ -59,6 +59,7 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 - **`Effect` is a struct single-case union**, so wrapping a function costs no extra allocation (about 20% faster on bind chains, Ref and Queue). Because that makes the packages binary-coupled, `src/Directory.Build.targets` pins every inter-package NuGet dependency to the exact version (`[x]`): the four packages are always released and upgraded together.
 - **Queue wraps Channel<T>**: `System.Threading.Channels` under the hood for performance.
 - **Push-based Stream**: `Stream<'R,'E,'A>` uses an emit callback for natural backpressure. `emit` returns `Task<bool>` ("want more?"): early termination (`take`, `takeWhile`, `runHead`, an error in `mapEffect`) returns `false` instead of cancelling. The token means only real cancellation, and producers end with `OperationCanceledException`, never a partial `Ok`. Synchronous producer loops yield every 1024 items so an infinite stream can't block its caller.
+- **Time goes through `Clock`** (Core.fs): `Effect.sleep`, schedule delays, `timeout` and `Stream.throttle` wait on `Clock.current()`, an `AsyncLocal` set by `Clock.withClock` (so it flows to forked fibers). Never call `Task.Delay` directly in a combinator; `TestClock` implements `IClock`.
 - **Opaque concurrent types**: `Ref`, `Deferred`, `Queue` are classes with private state to prevent bypassing thread-safety.
 
 ## File Compile Order (F# requires explicit ordering)

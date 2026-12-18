@@ -66,6 +66,16 @@ module Schedule =
     let maxDelay (cap: TimeSpan) (schedule: Schedule<'A>) : Schedule<'A> =
         map (fun delay -> if delay > cap then cap else delay) schedule
 
+    /// Continues only while predicate holds for the input (the error for retry, the value for
+    /// repeat), for example to retry only errors that are transient.
+    let whileInput (predicate: 'A -> bool) (schedule: Schedule<'A>) : Schedule<'A> =
+        { Step = fun a n -> if predicate a then schedule.Step a n else Done }
+
+    /// Continues until predicate holds for the input.
+    let untilInput (predicate: 'A -> bool) (schedule: Schedule<'A>) : Schedule<'A> =
+        whileInput (predicate >> not) schedule
+
+    /// Adds up to maxMs of random delay to each step.
     let jitter (maxMs: float) (schedule: Schedule<'A>) : Schedule<'A> =
         schedule |> map (fun delay ->
             let jitterMs = Random.Shared.NextDouble() * maxMs
@@ -102,7 +112,7 @@ module EffectSchedule =
 
                             // Task.Delay rounds a delay under 1 ms down to no delay at all.
                             if delay >= TimeSpan.FromMilliseconds 1.0 then
-                                do! Task.Delay(min delay Schedule.longestDelay, ct)
+                                do! Clock.current().Sleep(min delay Schedule.longestDelay, ct)
                             elif attempt % Runtime.YieldEvery = Runtime.YieldEvery - 1 then
                                 do! Task.Yield()
 

@@ -25,6 +25,7 @@ let private leaves = specs |> List.map Leaf
 let private matrix () : Prog list =
     [ for a in leaves do
           yield Map a
+          yield Fold a
 
           for b in leaves do
               yield FlatMap(a, b)
@@ -110,6 +111,7 @@ let rec private progGen (depth: int) : Gen<Prog> =
         Gen.frequency
             [ 4, Gen.map Leaf specGen
               1, Gen.map Map sub
+              1, Gen.map Fold sub
               2, Gen.map2 (fun a b -> FlatMap(a, b)) sub sub
               1, Gen.map2 (fun a b -> CatchAll(a, b)) sub sub
               1, Gen.map2 (fun a b -> OrElse(a, b)) sub sub
@@ -143,6 +145,7 @@ let rec private shrinkProg (prog: Prog) : seq<Prog> =
         | Retry _
         | Repeat _ -> ()
         | Map p
+        | Fold p
         | Ensuring(p, _)
         | AcquireUseRelease(_, p, _)
         | Timeout(_, p) -> yield p

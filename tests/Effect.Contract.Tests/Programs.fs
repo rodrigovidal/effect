@@ -9,6 +9,8 @@ open Eff.Contract.Probes
 type Prog =
     | Leaf of Spec
     | Map of Prog
+    /// Effect.fold: a value v becomes v + 1000, a typed error 0.
+    | Fold of Prog
     | FlatMap of Prog * Prog
     | CatchAll of Prog * handler: Prog
     | OrElse of Prog * fallback: Prog
@@ -98,6 +100,13 @@ let rec compile (tracker: Tracker) (nextId: int ref) (prog: Prog) : Effect<unit,
         let eff, m = compile tracker nextId p
         let shift = Set.map (function V v -> V(v + 1) | o -> o)
         Effect.map (fun v -> v + 1) eff, { m with Outcomes = shift m.Outcomes; PreCancelled = shift m.PreCancelled }
+
+    | Fold p ->
+        let eff, m = compile tracker nextId p
+        let handle = Set.map (function V v -> V(v + 1000) | E _ -> V 0 | o -> o)
+
+        Effect.fold (fun _ -> 0) (fun v -> v + 1000) eff,
+        { m with Outcomes = handle m.Outcomes; PreCancelled = handle m.PreCancelled }
 
     | FlatMap(p, q) ->
         let effP, mp = compile tracker nextId p

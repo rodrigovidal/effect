@@ -8,6 +8,13 @@ open System.Threading.Tasks
 /// A virtual clock for tests. Sleepers wait until the clock is moved past their wake time with
 /// Advance, AdvanceByMillis or Set. Sleepers are woken synchronously: when Advance returns,
 /// they have already resumed up to their next await.
+///
+/// Run code under it with Clock.withClock, and Effect.sleep, schedules, timeouts and
+/// Stream.throttle all wait on it:
+///
+///     let clock = TestClock()
+///     let fiber = program |> Clock.withClock clock |> ...fork...
+///     clock.Advance(TimeSpan.FromMinutes 5.0)
 type TestClock() =
     let mutable currentTime = DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero)
     let lockObj = obj ()
@@ -43,17 +50,24 @@ type TestClock() =
         for tcs in due do
             tcs.TrySetResult(()) |> ignore
 
-    let sleepUntil (wakeTimeFrom: DateTimeOffset -> DateTimeOffset) : Effect<'R, 'E, unit> =
-        Effect(fun _ ct ->
-            task {
-                // Like Task.Delay: an already-cancelled sleep is cancelled, even with no time to wait.
-                ct.ThrowIfCancellationRequested()
-                let tcs = TaskCompletionSource<unit>()
+    /// Sleeps for duration of virtual time. Timeout.InfiniteTimeSpan waits until cancelled.
+    let sleepFor (duration: TimeSpan) (ct: CancellationToken) : Task =
+        task {
+            // Like Task.Delay: an already-cancelled sleep is cancelled, even with no time to wait.
+            ct.ThrowIfCancellationRequested()
+            let tcs = TaskCompletionSource<unit>()
+            let forever = duration = Timeout.InfiniteTimeSpan
 
-                // A wake time that is not in the future (Sleep 0, a negative duration) is due now.
-                let wake =
-                    lock lockObj (fun () ->
-                        let wake = wakeTimeFrom currentTime
+            // A wake time that is not in the future (Sleep 0, a negative duration) is due now.
+            // A sleep forever is never registered: no Advance can reach it.
+            let wake =
+                lock lockObj (fun () ->
+                    if forever then
+                        DateTimeOffset.MaxValue
+                    else
+                        let wake =
+                            if duration >= DateTimeOffset.MaxValue - currentTime then DateTimeOffset.MaxValue
+                            else currentTime.Add(duration)
 
                         if wake <= currentTime then
                             tcs.TrySetResult(()) |> ignore
@@ -62,23 +76,30 @@ type TestClock() =
 
                         wake)
 
-                // A cancelled sleep is forgotten, so it doesn't count as pending any more.
-                use _ =
-                    ct.Register(fun () ->
+            // A cancelled sleep is forgotten, so it doesn't count as pending any more.
+            use _ =
+                ct.Register(fun () ->
+                    if not forever then
                         lock lockObj (fun () -> removeSleeper wake tcs)
-                        tcs.TrySetCanceled(ct) |> ignore)
 
-                do! tcs.Task
-                return (Ok(): Result<unit, 'E>)
-            })
+                    tcs.TrySetCanceled(ct) |> ignore)
+
+            do! tcs.Task
+        }
+
+    interface IClock with
+        member _.Now = lock lockObj (fun () -> currentTime)
+        member _.Sleep(duration, ct) = sleepFor duration ct
 
     member _.Now = lock lockObj (fun () -> currentTime)
 
-    member _.Sleep(ms: int) : Effect<'R, 'E, unit> =
-        sleepUntil (fun now -> now.AddMilliseconds(float ms))
+    /// Sleeps ms milliseconds of virtual time, whatever the current clock is.
+    member this.Sleep(ms: int) : Effect<'R, 'E, unit> =
+        Clock.sleep (TimeSpan.FromMilliseconds(float ms)) |> Clock.withClock this
 
-    member _.SleepTimeSpan(duration: TimeSpan) : Effect<'R, 'E, unit> =
-        sleepUntil (fun now -> now.Add(duration))
+    /// Sleeps for duration of virtual time, whatever the current clock is.
+    member this.SleepTimeSpan(duration: TimeSpan) : Effect<'R, 'E, unit> =
+        Clock.sleep duration |> Clock.withClock this
 
     member _.Advance(duration: TimeSpan) = moveTo (fun now -> now.Add(duration))
 

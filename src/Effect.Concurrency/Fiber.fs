@@ -353,8 +353,9 @@ module EffectConcurrency =
     let collectAllPar (maxParallel: int) (effects: Effect<'R, 'E, 'A> list) : Effect<'R, 'E, 'A list> =
         forEachPar maxParallel effects id
 
-    /// Runs eff with a time limit: Some result if it finishes in time, None if not (eff is then
-    /// cancelled and awaited). An invalid duration fails before eff starts.
+    /// Runs eff with a time limit, measured on the current clock (see Clock): Some result if it
+    /// finishes in time, None if not (eff is then cancelled and awaited). An invalid duration
+    /// fails before eff starts.
     let timeout (duration: TimeSpan) (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A option> =
         let (Effect f) = eff
 
@@ -362,7 +363,7 @@ module EffectConcurrency =
             task {
                 use timerCts = new CancellationTokenSource()
                 // Created before the work starts, so an invalid duration throws with nothing running.
-                let delay = Task.Delay(duration, timerCts.Token)
+                let delay = Clock.current().Sleep(duration, timerCts.Token)
 
                 use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
                 let work = TaskHelper.runAsync (fun () -> f r cts.Token) CancellationToken.None

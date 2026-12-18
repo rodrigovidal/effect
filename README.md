@@ -116,6 +116,15 @@ let resilient =
         Schedule.exponentialN (TimeSpan.FromMilliseconds 100.0) 3)
 ```
 
+Retry only the errors worth retrying with `Schedule.whileInput`:
+
+```fsharp
+let isTransient = function Timeout _ | ConnectionError _ -> true | _ -> false
+
+fetchFromApi ()
+|> EffectSchedule.retry (Schedule.exponentialN (TimeSpan.FromMilliseconds 100.0) 5 |> Schedule.whileInput isTransient)
+```
+
 ### Environment / dependency injection
 
 ```fsharp
@@ -269,21 +278,24 @@ cts.CancelAfter(1000)
 let! result = Effect.runWithCancellation myEnv cts.Token myEffect
 ```
 
-## Testing with TestClock
+## Time and testing with TestClock
 
-Test time-dependent effects without real delays:
+`Effect.sleep`, the delays of schedules, `EffectConcurrency.timeout` and `Stream.throttle` all wait on the current clock (`IClock`), which is the system clock unless an effect runs under `Clock.withClock`. The clock flows to everything the effect runs, forked fibers included. `Clock.now` reads it, and `Clock.fromTimeProvider` adapts any .NET `TimeProvider`.
+
+So code with real delays is tested without waiting, and without changing it:
 
 ```fsharp
 let clock = TestClock()
 
-let program = effect {
-    do! clock.Sleep 5000
-    return "done"
-}
+// Retries with 1 s, 2 s, 4 s of backoff.
+let resultTask =
+    fetchFromApi ()
+    |> EffectSchedule.retry (Schedule.exponentialN (TimeSpan.FromSeconds 1.0) 3)
+    |> Clock.withClock clock
+    |> Effect.run env
 
-let resultTask = Effect.run () program
-clock.AdvanceByMillis 5000  // resolves instantly
-let! result = resultTask    // Ok "done"
+let! _ = clock.WaitForSleepers 1      // the first retry is waiting
+clock.Advance(TimeSpan.FromSeconds 1.0) // runs it right away
 ```
 
 ## API overview
@@ -297,12 +309,19 @@ let! result = resultTask    // Ok "done"
 | `map` / `mapError` | Transform success or error |
 | `flatMap` | Monadic bind |
 | `catchAll` | Recover from errors |
+| `fold` / `foldEffect` | Handle both a typed error and a value |
+| `either` / `option` | Move the typed error into the value (`Result`, `Option`) |
+| `fromResult` / `fromOption` | Lift a `Result` or an `Option` |
+| `filterOrFail` | Fail when the value doesn't satisfy a predicate |
+| `zipWith` / `flatten` / `tapEffect` | Combine, flatten, run an effect on the value and keep it |
+| `onlyIf` / `unless` | Run a unit effect conditionally |
+| `unit` | The effect that succeeds with `()` |
 | `zip` | Combine two effects |
 | `provide` | Eliminate environment |
 | `orElse` | Fallback on error |
 | `tap` / `tapError` | Side effects without changing value |
 | `forEach` / `collectAll` | Traverse lists in order, stopping at the first error |
-| `sleep` / `sleepTimeSpan` | Cancellation-aware delay |
+| `sleep` / `sleepTimeSpan` | Cancellation-aware delay on the current clock |
 | `fromTask` / `fromTaskResult` | Wrap a function returning a Task; it is called again on every run |
 | `tryCatch` / `tryCatchTask` | Turn exceptions from a function or Task into typed errors |
 | `acquireUseRelease` / `ensuring` | Release a resource or run cleanup on success, error, defect and cancellation |
@@ -311,7 +330,11 @@ let! result = resultTask    // Ok "done"
 
 ### Schedule module
 
-`once`, `recurs`, `spaced`, `spacedN`, `exponential`, `exponentialN`, `maxRetries`, `maxDelay`, `jitter`
+`once`, `recurs`, `spaced`, `spacedN`, `exponential`, `exponentialN`, `maxRetries`, `maxDelay`, `jitter`, `whileInput`, `untilInput`
+
+### Clock module
+
+`live`, `fromTimeProvider`, `current`, `withClock`, `now`, `sleep`
 
 Delays are capped at `Schedule.longestDelay` (about 49 days, the most `Task.Delay` accepts), so an unbounded `exponential` never overflows. Use `maxDelay` for a smaller cap.
 
@@ -328,7 +351,7 @@ Delays are capped at `Schedule.longestDelay` (about 49 days, the most `Task.Dela
 | `Deferred` | `make`, `succeed`, `fail`, `await`, `poll`, `state` |
 | `Queue` | `bounded`, `unbounded`, `put`, `take`, `offer`, `poll`, `size`, `isEmpty`, `isFull` |
 | `Stream` | `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `map`, `filter`, `flatMap`, `take`, `drop`, `grouped`, `throttle`, `merge`, `mergeAll`, `runCollect`, `runForEach`, `runFold`, `runDrain` |
-| `TestClock` | `Sleep`, `SleepTimeSpan`, `Advance`, `AdvanceByMillis`, `Set`, `WaitForSleepers` |
+| `TestClock` | An `IClock` for `Clock.withClock`: `Advance`, `AdvanceByMillis`, `Set`, `Now`, `PendingSleepCount`, `WaitForSleepers`, and `Sleep`/`SleepTimeSpan` to sleep on it directly |
 | Combinators | `zipPar` (the first failure cancels the other), `forEachPar` / `collectAllPar` (bounded parallelism), `raceAll` (first success), `raceFirst` (first result), `timeout`, `supervised` (children are cancelled and awaited when the parent ends) |
 
 ### Platform

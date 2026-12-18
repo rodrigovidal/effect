@@ -100,6 +100,67 @@ module internal Runtime =
 
     let inline error (e: 'E) : Task<Result<'A, 'E>> = Task.FromResult(Error e)
 
+/// The source of time for sleep, schedules, timeouts and throttling. Tests swap in a virtual
+/// clock (TestClock in Effect.Concurrency) with Clock.withClock, so time-based code runs
+/// instantly and deterministically.
+type IClock =
+    /// The current time.
+    abstract Now: DateTimeOffset
+    /// A Task that completes after duration, with the arguments and exceptions of Task.Delay:
+    /// Timeout.InfiniteTimeSpan never completes, and ct cancels the wait.
+    abstract Sleep: duration: TimeSpan * ct: CancellationToken -> Task
+
+module Clock =
+
+    /// The system clock: DateTimeOffset.UtcNow and Task.Delay.
+    let live: IClock =
+        { new IClock with
+            member _.Now = DateTimeOffset.UtcNow
+            member _.Sleep(duration, ct) = Task.Delay(duration, ct) }
+
+    /// A clock reading a TimeProvider, such as FakeTimeProvider from
+    /// Microsoft.Extensions.TimeProvider.Testing.
+    let fromTimeProvider (provider: TimeProvider) : IClock =
+        { new IClock with
+            member _.Now = provider.GetUtcNow()
+            member _.Sleep(duration, ct) = Task.Delay(duration, provider, ct) }
+
+    let private ambient = AsyncLocal<IClock>()
+
+    /// The clock of the code running now: the one set by the closest enclosing withClock, or live.
+    let current () : IClock =
+        let clock = ambient.Value
+        if isNull (box clock) then live else clock
+
+    /// Runs eff with clock as the clock of everything it runs, including the fibers it forks.
+    /// The clock flows with the .NET ExecutionContext, like any AsyncLocal.
+    let withClock (clock: IClock) (Effect f: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> =
+        Effect(fun r ct ->
+            let previous = ambient.Value
+            ambient.Value <- clock
+
+            try
+                Runtime.invoke f r ct
+            finally
+                ambient.Value <- previous)
+
+    /// The current time of the current clock.
+    let now<'R, 'E> : Effect<'R, 'E, DateTimeOffset> =
+        Effect(fun _ _ -> Task.FromResult(Ok(current().Now): Result<DateTimeOffset, 'E>))
+
+    /// Waits for duration on the current clock.
+    let sleep (duration: TimeSpan) : Effect<'R, 'E, unit> =
+        Effect(fun _ ct ->
+            let delay = current().Sleep(duration, ct)
+
+            if delay.IsCompletedSuccessfully then
+                Cached<'R, 'E>.UnitTask
+            else
+                task {
+                    do! delay
+                    return (Ok(): Result<unit, 'E>)
+                })
+
 module Effect =
 
     let succeed (a: 'A) : Effect<'R, 'E, 'A> =
@@ -226,6 +287,74 @@ module Effect =
                     f e
                     Runtime.error e))
 
+    /// The effect that succeeds with (), allocating nothing.
+    let unit<'R, 'E> : Effect<'R, 'E, unit> = Cached<'R, 'E>.Unit
+
+    /// Succeeds with the value of Ok, fails with the error of Error.
+    let fromResult (result: Result<'A, 'E>) : Effect<'R, 'E, 'A> =
+        Effect(fun _ _ -> Task.FromResult result)
+
+    /// Succeeds with the value of Some, fails with ifNone for None.
+    let fromOption (ifNone: 'E) (option: 'A option) : Effect<'R, 'E, 'A> =
+        match option with
+        | Some a -> succeed a
+        | None -> fail ifNone
+
+    /// Runs eff, then the effect it succeeds with.
+    let flatten (eff: Effect<'R, 'E, Effect<'R, 'E, 'A>>) : Effect<'R, 'E, 'A> = flatMap id eff
+
+    /// Combines the values of two effects, run one after the other, with f.
+    let zipWith (f: 'A -> 'B -> 'C) (first: Effect<'R, 'E, 'A>) (second: Effect<'R, 'E, 'B>) : Effect<'R, 'E, 'C> =
+        zip first second |> map (fun (a, b) -> f a b)
+
+    /// Handles both outcomes: onError for a typed error, onSuccess for a value. Defects and
+    /// cancellation are not outcomes: they propagate.
+    let fold (onError: 'E -> 'B) (onSuccess: 'A -> 'B) (Effect g: Effect<'R, 'E, 'A>) : Effect<'R, 'E2, 'B> =
+        Effect(fun r ct ->
+            Runtime.bindTask
+                (Runtime.invoke g r ct)
+                (fun a -> Runtime.ok (onSuccess a))
+                (fun e -> Runtime.ok (onError e)))
+
+    /// Like fold, continuing with an effect for each outcome.
+    let foldEffect
+        (onError: 'E -> Effect<'R, 'E2, 'B>)
+        (onSuccess: 'A -> Effect<'R, 'E2, 'B>)
+        (Effect g: Effect<'R, 'E, 'A>)
+        : Effect<'R, 'E2, 'B> =
+        Effect(fun r ct ->
+            Runtime.bindTask
+                (Runtime.invoke g r ct)
+                (fun a ->
+                    let (Effect h) = onSuccess a
+                    Runtime.invoke h r ct)
+                (fun e ->
+                    let (Effect h) = onError e
+                    Runtime.invoke h r ct))
+
+    /// Moves the typed error into the value: never fails with a typed error.
+    let either (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E2, Result<'A, 'E>> = fold Error Ok eff
+
+    /// Some value on success, None on a typed error, which is discarded.
+    let option (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E2, 'A option> = fold (fun _ -> None) Some eff
+
+    /// Fails with onFalse of the value when it doesn't satisfy predicate.
+    let filterOrFail (predicate: 'A -> bool) (onFalse: 'A -> 'E) (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> =
+        eff |> flatMap (fun a -> if predicate a then succeed a else fail (onFalse a))
+
+    /// Runs eff only when condition is true. eff is built before the check: pass an effect, not
+    /// work done while building it.
+    let onlyIf (condition: bool) (eff: Effect<'R, 'E, unit>) : Effect<'R, 'E, unit> =
+        if condition then eff else unit
+
+    /// Runs eff only when condition is false.
+    let unless (condition: bool) (eff: Effect<'R, 'E, unit>) : Effect<'R, 'E, unit> = onlyIf (not condition) eff
+
+    /// Runs the effect f builds from the value, keeping the value. An error from that effect is
+    /// the error of the whole.
+    let tapEffect (f: 'A -> Effect<'R, 'E, 'B>) (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> =
+        eff |> flatMap (fun a -> f a |> map (fun _ -> a))
+
     /// Runs eff, then always runs finalizer: after a success, a typed error, a defect or
     /// cancellation. The finalizer gets a token that is not cancelled, so cleanup runs to the end.
     ///
@@ -320,16 +449,9 @@ module Effect =
     let collectAll (effects: Effect<'R, 'E, 'A> list) : Effect<'R, 'E, 'A list> =
         forEach effects id
 
+    /// Waits ms milliseconds on the current clock (see Clock). -1 waits forever.
     let sleep (ms: int) : Effect<'R, 'E, unit> =
-        Effect(fun _ ct ->
-            task {
-                do! Task.Delay(ms, ct)
-                return (Ok(): Result<unit, 'E>)
-            })
+        Clock.sleep (TimeSpan.FromMilliseconds(float ms))
 
-    let sleepTimeSpan (duration: System.TimeSpan) : Effect<'R, 'E, unit> =
-        Effect(fun _ ct ->
-            task {
-                do! Task.Delay(duration, ct)
-                return (Ok(): Result<unit, 'E>)
-            })
+    /// Waits for duration on the current clock (see Clock).
+    let sleepTimeSpan (duration: TimeSpan) : Effect<'R, 'E, unit> = Clock.sleep duration

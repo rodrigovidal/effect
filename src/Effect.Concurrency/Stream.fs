@@ -379,6 +379,7 @@ module Stream =
                 | Error e -> return Error e
             })
 
+    /// Waits delay on the current clock (see Clock) after each item the consumer still wants.
     let throttle (delay: TimeSpan) (Stream run) : Stream<'R, 'E, 'A> =
         Stream(fun r ct emit ->
             run r ct (fun a ->
@@ -386,7 +387,7 @@ module Stream =
                     let! wantsMore = emit a
 
                     if wantsMore then
-                        do! Task.Delay(delay, ct)
+                        do! Clock.current().Sleep(delay, ct)
 
                     return wantsMore
                 }))
