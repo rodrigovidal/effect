@@ -1,6 +1,9 @@
 namespace Eff
 
 open System
+open System.Collections.Concurrent
+open System.Collections.Generic
+open System.Runtime.CompilerServices
 open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
@@ -8,7 +11,27 @@ open System.Threading.Tasks
 type Layer<'RIn, 'E, 'ROut> =
     { Build: 'RIn -> CancellationToken -> Task<Result<'ROut * (unit -> Task<unit>), 'E>> }
 
+/// One shared layer within a build: started once, and only its first user gets the real release.
+type private MemoEntry(start: unit -> obj) =
+    let built = lazy (start ())
+    let mutable claims = 0
+    member _.Built = built.Value
+    member _.ClaimRelease() = Interlocked.Increment(&claims) = 1
+
+/// The layers built so far by one call to Layer.build / buildAndRun, keyed by layer identity.
+[<AllowNullLiteral>]
+type private MemoMap() =
+    member val Entries = ConcurrentDictionary<obj, MemoEntry>(ReferenceEqualityComparer.Instance)
+
 module Layer =
+
+    /// The memo map of the build in progress, flowing through awaits.
+    let private currentBuild = AsyncLocal<MemoMap>()
+
+    /// Layers marked with Layer.fresh: never shared.
+    let private freshLayers = ConditionalWeakTable<obj, obj>()
+
+    let private noRelease () = Task.FromResult(())
 
     /// Runs f, capturing a synchronous or asynchronous exception as a value.
     let private attempt (f: unit -> Task<'T>) : Task<Choice<'T, exn>> =
@@ -66,6 +89,43 @@ module Layer =
             | Choice2Of2 ex -> return! releaseAndRethrow ex release1
         }
 
+    /// Builds a layer inside the current build: a layer already built in this build (same
+    /// value) is shared instead of being built again, and is released once, by its first user.
+    let private buildShared
+        (layer: Layer<'RIn, 'E, 'ROut>)
+        (rIn: 'RIn)
+        (ct: CancellationToken)
+        : Task<Result<'ROut * (unit -> Task<unit>), 'E>> =
+        let memo = currentBuild.Value
+        let mutable marker = null
+
+        if isNull memo || freshLayers.TryGetValue(layer, &marker) then
+            layer.Build rIn ct
+        else
+            let entry = memo.Entries.GetOrAdd(box layer, fun _ -> MemoEntry(fun () -> box (layer.Build rIn ct)))
+
+            task {
+                match! (entry.Built :?> Task<Result<'ROut * (unit -> Task<unit>), 'E>>) with
+                | Ok(rOut, release) -> return Ok(rOut, (if entry.ClaimRelease() then release else noRelease))
+                | Error e -> return Error e
+            }
+
+    /// Runs a top-level build with its own memo map.
+    let private inNewBuild (run: unit -> Task<'T>) : Task<'T> =
+        let previous = currentBuild.Value
+        currentBuild.Value <- MemoMap()
+
+        try
+            run ()
+        finally
+            currentBuild.Value <- previous
+
+    /// Marks a layer as never shared: every use builds a new instance.
+    let fresh (layer: Layer<'RIn, 'E, 'ROut>) : Layer<'RIn, 'E, 'ROut> =
+        let copy = { Build = layer.Build }
+        freshLayers.AddOrUpdate(copy, null)
+        copy
+
     let fromEffect (eff: Effect<'RIn, 'E, 'ROut>) : Layer<'RIn, 'E, 'ROut> =
         { Build = fun rIn ct ->
             task {
@@ -99,7 +159,7 @@ module Layer =
     let map (f: 'ROut1 -> 'ROut2) (layer: Layer<'RIn, 'E, 'ROut1>) : Layer<'RIn, 'E, 'ROut2> =
         { Build = fun rIn ct ->
             task {
-                match! layer.Build rIn ct with
+                match! buildShared layer rIn ct with
                 | Ok(rOut, release) ->
                     // If f throws, release what was built before rethrowing.
                     match! attempt (fun () -> Task.FromResult(f rOut)) with
@@ -111,7 +171,7 @@ module Layer =
     let mapError (f: 'E1 -> 'E2) (layer: Layer<'RIn, 'E1, 'ROut>) : Layer<'RIn, 'E2, 'ROut> =
         { Build = fun rIn ct ->
             task {
-                match! layer.Build rIn ct with
+                match! buildShared layer rIn ct with
                 | Ok(rOut, release) -> return Ok(rOut, release)
                 | Error e -> return Error(f e)
             } }
@@ -119,8 +179,8 @@ module Layer =
     let compose (second: Layer<'RMid, 'E, 'ROut>) (first: Layer<'RIn, 'E, 'RMid>) : Layer<'RIn, 'E, 'ROut> =
         { Build = fun rIn ct ->
             task {
-                match! first.Build rIn ct with
-                | Ok(rMid, release1) -> return! buildOnTop release1 (fun () -> second.Build rMid ct) id
+                match! buildShared first rIn ct with
+                | Ok(rMid, release1) -> return! buildOnTop release1 (fun () -> buildShared second rMid ct) id
                 | Error e -> return Error e
             } }
 
@@ -130,19 +190,19 @@ module Layer =
         : Layer<'RIn, 'E, 'R1 * 'R2> =
         { Build = fun rIn ct ->
             task {
-                match! layer1.Build rIn ct with
-                | Ok(r1, release1) -> return! buildOnTop release1 (fun () -> layer2.Build rIn ct) (fun r2 -> (r1, r2))
+                match! buildShared layer1 rIn ct with
+                | Ok(r1, release1) -> return! buildOnTop release1 (fun () -> buildShared layer2 rIn ct) (fun r2 -> (r1, r2))
                 | Error e -> return Error e
             } }
 
     let build (layer: Layer<unit, 'E, 'ROut>) : Task<Result<'ROut * (unit -> Task<unit>), 'E>> =
-        layer.Build () CancellationToken.None
+        inNewBuild (fun () -> buildShared layer () CancellationToken.None)
 
     let buildWithCancellation
         (layer: Layer<unit, 'E, 'ROut>)
         (ct: CancellationToken)
         : Task<Result<'ROut * (unit -> Task<unit>), 'E>> =
-        layer.Build () ct
+        inNewBuild (fun () -> buildShared layer () ct)
 
     /// Builds the layer, runs eff with it, and always releases it, with the rules of
     /// Effect.ensuring: the release runs after a success, a typed error, a defect or
@@ -153,7 +213,7 @@ module Layer =
         (eff: Effect<'R, 'E, 'A>)
         : Task<Result<'A, 'E>> =
         task {
-            match! layer.Build () ct with
+            match! buildWithCancellation layer ct with
             | Ok(env, release) ->
                 let program = eff |> Effect.provide env |> Effect.ensuring (Effect.fromTask release)
                 return! Effect.runWithCancellation () ct program

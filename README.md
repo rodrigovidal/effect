@@ -151,6 +151,8 @@ let appLayer =
 let result = Layer.buildAndRun appLayer (getUser 1)
 ```
 
+Within one build, a layer used in several places is built once and shared, and released once, after everything that depends on it. Mark it with `Layer.fresh` to get a new instance at every use. If building or releasing throws, every layer already built is still released.
+
 ### Concurrency (Effect.Concurrency)
 
 ```fsharp
@@ -311,7 +313,7 @@ let! result = resultTask    // Ok "done"
 
 ### Layer module
 
-`fromEffect`, `scoped`, `scopedDisposable`, `compose`, `merge`, `map`, `mapError`, `build`, `buildAndRun`
+`fromEffect`, `scoped`, `scopedDisposable`, `compose`, `merge`, `map`, `mapError`, `fresh`, `build`, `buildWithCancellation`, `buildAndRun`, `buildAndRunWithCancellation`
 
 ### Concurrency
 

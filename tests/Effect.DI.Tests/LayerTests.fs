@@ -550,3 +550,114 @@ let ``map releases the layer when the mapping function throws`` () =
         Assert.Equal("map blew up", ex.Message)
         Assert.Equal<string list>([ "release env" ], List.ofSeq log)
     }
+
+// ---------------------------------------------------------------------------
+// Memoization: a layer shared within one build is built and released once
+// ---------------------------------------------------------------------------
+
+/// A layer that counts its builds and logs its releases; each build gets a new instance id.
+let private counted (log: System.Collections.Concurrent.ConcurrentQueue<string>) (builds: int ref) (name: string) : Layer<unit, LayerError, string> =
+    Layer.scoped
+        (Effect.fromTask (fun () ->
+            let n = System.Threading.Interlocked.Increment(&builds.contents)
+            Task.FromResult $"{name}#{n}"))
+        (fun instance ->
+            log.Enqueue $"release {instance}"
+            task { () })
+
+[<Fact>]
+let ``a layer used twice in one build is built once and shared`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        let builds = ref 0
+        let db = counted log builds "db"
+
+        let! built = Layer.build (Layer.merge db db)
+
+        match built with
+        | Ok((a, b), release) ->
+            Assert.Equal("db#1", a)
+            Assert.Equal("db#1", b)
+            Assert.Equal(1, builds.Value)
+            do! release ()
+            Assert.Equal<string list>([ "release db#1" ], List.ofSeq log)
+        | Error e -> failwithf "%A" e
+    }
+
+[<Fact>]
+let ``a shared dependency in a diamond is built once and released after its users`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        let builds = ref 0
+        let db = counted log builds "db"
+
+        let repo name =
+            Layer.scoped (Effect.env<string, LayerError> |> Effect.map (fun dbName -> $"{name}({dbName})")) (fun r ->
+                log.Enqueue $"release {r}"
+                task { () })
+
+        let app = Layer.merge (db |> Layer.compose (repo "users")) (db |> Layer.compose (repo "orders"))
+
+        let! built = Layer.build app
+
+        match built with
+        | Ok((users, orders), release) ->
+            Assert.Equal("users(db#1)", users)
+            Assert.Equal("orders(db#1)", orders)
+            Assert.Equal(1, builds.Value)
+            do! release ()
+            Assert.Equal<string list>(
+                [ "release orders(db#1)"; "release users(db#1)"; "release db#1" ],
+                List.ofSeq log)
+        | Error e -> failwithf "%A" e
+    }
+
+[<Fact>]
+let ``separate builds of the same layer build it again`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        let builds = ref 0
+        let db = counted log builds "db"
+
+        let! first = Layer.build db
+        let! second = Layer.build db
+
+        Assert.Equal(2, builds.Value)
+
+        match first, second with
+        | Ok(a, _), Ok(b, _) -> Assert.NotEqual<string>(a, b)
+        | _ -> failwith "expected two successful builds"
+    }
+
+[<Fact>]
+let ``a fresh layer is built again at every use`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        let builds = ref 0
+        let db = counted log builds "db" |> Layer.fresh
+
+        let! built = Layer.build (Layer.merge db db)
+
+        match built with
+        | Ok((a, b), release) ->
+            Assert.Equal(2, builds.Value)
+            Assert.NotEqual<string>(a, b)
+            do! release ()
+            Assert.Equal(2, log.Count)
+        | Error e -> failwithf "%A" e
+    }
+
+[<Fact>]
+let ``buildAndRun shares a layer used twice`` () =
+    task {
+        let log = System.Collections.Concurrent.ConcurrentQueue<string>()
+        let builds = ref 0
+        let db = counted log builds "db"
+
+        let! result =
+            Layer.buildAndRun (Layer.merge db db) (Effect.env<string * string, LayerError> |> Effect.map (fun (a, b) -> a = b))
+
+        Assert.Equal(Ok true, result)
+        Assert.Equal(1, builds.Value)
+        Assert.Equal<string list>([ "release db#1" ], List.ofSeq log)
+    }
