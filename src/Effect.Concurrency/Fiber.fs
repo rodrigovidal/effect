@@ -146,6 +146,9 @@ module EffectConcurrency =
         let (Effect f) = eff
         Effect(fun r _ -> Task.FromResult(Ok(start f r CancellationToken.None)))
 
+    /// Runs both effects at the same time, on the thread pool, and returns both results. The first
+    /// one to fail (typed error or defect) cancels the other, which is awaited before zipPar returns,
+    /// and becomes the result.
     let zipPar (eff1: Effect<'R, 'E, 'A>) (eff2: Effect<'R, 'E, 'B>) : Effect<'R, 'E, 'A * 'B> =
         let (Effect f1) = eff1
         let (Effect f2) = eff2
@@ -153,23 +156,40 @@ module EffectConcurrency =
         Effect(fun r ct ->
             task {
                 use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                let linkedCt = cts.Token
+                let task1 = TaskHelper.runAsync (fun () -> f1 r cts.Token) CancellationToken.None
+                let task2 = TaskHelper.runAsync (fun () -> f2 r cts.Token) CancellationToken.None
 
-                let task1 = f1 r linkedCt
-                let task2 = f2 r linkedCt
+                let failed (t: Task<Result<'T, 'E>>) =
+                    not t.IsCompletedSuccessfully || Result.isError t.Result
 
-                let! result1 = task1
+                let! first = Task.WhenAny(task1 :> Task, task2 :> Task)
+                let firstIs1 = obj.ReferenceEquals(first, task1)
 
-                match result1 with
-                | Error e ->
+                if (firstIs1 && failed task1) || (not firstIs1 && failed task2) then
+                    // Stop the other one and wait for it, whatever its outcome, then report the failure.
                     cts.Cancel()
-                    try let! _ = task2 in () with _ -> ()
-                    return Error e
-                | Ok a ->
+
+                    try
+                        do! Task.WhenAll(task1 :> Task, task2 :> Task)
+                    with _ ->
+                        ()
+
+                    if firstIs1 then
+                        match! task1 with
+                        | Error e -> return Error e
+                        | Ok _ -> return invalidOp "unreachable"
+                    else
+                        match! task2 with
+                        | Error e -> return Error e
+                        | Ok _ -> return invalidOp "unreachable"
+                else
+                    let! result1 = task1
                     let! result2 = task2
-                    match result2 with
-                    | Ok b -> return Ok(a, b)
-                    | Error e -> return Error e
+
+                    match result1, result2 with
+                    | Ok a, Ok b -> return Ok(a, b)
+                    | Error e, _
+                    | _, Error e -> return Error e
             })
 
     /// Starts every effect and returns the result of the first one to finish, success or
@@ -322,18 +342,24 @@ module EffectConcurrency =
     let collectAllPar (maxParallel: int) (effects: Effect<'R, 'E, 'A> list) : Effect<'R, 'E, 'A list> =
         forEachPar maxParallel effects id
 
+    /// Runs eff with a time limit: Some result if it finishes in time, None if not (eff is then
+    /// cancelled and awaited). An invalid duration fails before eff starts.
     let timeout (duration: TimeSpan) (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A option> =
         let (Effect f) = eff
 
         Effect(fun r ct ->
             task {
+                use timerCts = new CancellationTokenSource()
+                // Created before the work starts, so an invalid duration throws with nothing running.
+                let delay = Task.Delay(duration, timerCts.Token)
+
                 use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                let work = TaskHelper.runAsync (fun () -> f r cts.Token) cts.Token
-                let delay = Task.Delay(duration)
+                let work = TaskHelper.runAsync (fun () -> f r cts.Token) CancellationToken.None
 
                 let! completed = Task.WhenAny(work :> Task, delay)
 
-                if completed = (work :> Task) then
+                if obj.ReferenceEquals(completed, work) then
+                    timerCts.Cancel()
                     let! result = work
 
                     match result with
@@ -347,48 +373,57 @@ module EffectConcurrency =
                         ()
                     with
                     | :? OperationCanceledException -> ()
-                    | :? AggregateException -> ()
 
                     return (Ok None: Result<'A option, 'E>)
             })
 
+    /// Runs parent while the children run in the background. When parent finishes, the children
+    /// are cancelled and all awaited, so none outlives supervised. The result is parent's, except
+    /// that a child that died with a defect (an exception other than its cancellation) makes
+    /// supervised throw it, unless parent threw too: parent's own exception wins. The children's
+    /// own results and typed errors are discarded.
     let supervised
         (children: Effect<'R, 'E, 'A> list)
         (parent: Effect<'R, 'E, 'B>)
         : Effect<'R, 'E, 'B> =
         Effect(fun r ct ->
             task {
-                let childCtsList =
-                    children |> List.map (fun _ -> CancellationTokenSource.CreateLinkedTokenSource(ct))
+                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+
+                let childTasks =
+                    children
+                    |> List.map (fun (Effect f) -> TaskHelper.runAsync (fun () -> f r cts.Token) CancellationToken.None :> Task)
+
+                let (Effect parentF) = parent
+
+                let! outcome =
+                    task {
+                        try
+                            let! result = parentF r ct
+                            return Choice1Of2 result
+                        with ex ->
+                            return Choice2Of2 ex
+                    }
+
+                cts.Cancel()
 
                 try
-                    let childTasks =
-                        children
-                        |> List.mapi (fun i (Effect f) ->
-                            TaskHelper.runAsync (fun () -> f r childCtsList.[i].Token) childCtsList.[i].Token)
+                    do! Task.WhenAll(childTasks)
+                with _ ->
+                    ()
 
-                    let (Effect parentF) = parent
+                let childDefect =
+                    childTasks
+                    |> List.tryPick (fun t ->
+                        if t.IsFaulted then
+                            t.Exception.InnerExceptions |> Seq.tryFind (fun e -> not (e :? OperationCanceledException))
+                        else
+                            None)
 
-                    let cancelAndWait () =
-                        task {
-                            for cts in childCtsList do
-                                cts.Cancel()
-
-                            for t in childTasks do
-                                try let! _ = t in ()
-                                with
-                                | :? OperationCanceledException -> ()
-                                | :? AggregateException -> ()
-                        }
-
-                    try
-                        let! result = parentF r ct
-                        do! cancelAndWait ()
-                        return result
-                    with ex ->
-                        do! cancelAndWait ()
-                        return raise ex
-                finally
-                    for cts in childCtsList do
-                        cts.Dispose()
+                match outcome, childDefect with
+                | Choice2Of2 ex, _
+                | Choice1Of2 _, Some ex ->
+                    ExceptionDispatchInfo.Capture(ex).Throw()
+                    return Unchecked.defaultof<_>
+                | Choice1Of2 result, None -> return result
             })

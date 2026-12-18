@@ -30,7 +30,8 @@ let defaultSources =
 let fetchFeed (client: IHttpClient) (source: FeedSource) : Stream<unit, FeedError, FeedItem> =
     Stream.fromEffect (
         effect {
-            let! response =
+            // The response is ours to dispose once the body is read.
+            use! response =
                 client.Get source.Url
                 |> Effect.mapError (fun e ->
                     FetchFailed(source.Name, $"{e}"))

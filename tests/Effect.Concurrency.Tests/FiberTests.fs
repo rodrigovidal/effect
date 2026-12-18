@@ -697,12 +697,16 @@ let ``zipPar does not leave the first effect running when the second fails with 
     task {
         let mutable firstFinished = false
 
+        // The first effect is cancelled by the failure of the second; it must have ended either way.
         let first: Effect<unit, FiberError, int> =
-            effect {
-                do! Effect.sleep 200
-                firstFinished <- true
-                return 1
-            }
+            Effect(fun _ ct ->
+                task {
+                    try
+                        do! Task.Delay(200, ct)
+                        return Ok 1
+                    finally
+                        firstFinished <- true
+                })
 
         let second: Effect<unit, FiberError, int> =
             Effect.succeed 2 |> Effect.map (fun _ -> failwith "defect in second")

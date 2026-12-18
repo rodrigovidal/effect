@@ -1,6 +1,7 @@
 namespace Eff.Platform
 
 open System
+open System.Threading.Tasks
 open Eff
 
 /// Console I/O as effects. Each method works in any environment 'R, so it can be used
@@ -15,13 +16,15 @@ module Console =
 
     let live : IConsole =
         { new IConsole with
+            /// Reads a line on a thread-pool thread. Cancelling the effect returns at once, but the
+            /// read itself can't be interrupted: it keeps waiting, and the line it then reads is lost.
             member _.ReadLine() =
-                Effect(fun _ _ ->
+                Effect(fun _ ct ->
                     task {
                         try
-                            let line = System.Console.ReadLine()
+                            let! line = Task.Run<string>(fun () -> System.Console.ReadLine()).WaitAsync(ct)
                             return Ok(Option.ofObj line)
-                        with ex ->
+                        with :? IO.IOException as ex ->
                             return Error(ReadError ex.Message)
                     })
 
@@ -46,6 +49,8 @@ module Console =
                         return (Ok(): Result<unit, ConsoleError>)
                     }) }
 
+    /// A console for tests: ReadLine reads from Input, writes go to Output and Errors. Safe to use
+    /// from several fibers at once; read Output and Errors once the program has finished.
     let testConsole () =
         let input = System.Collections.Generic.Queue<string>()
         let output = System.Collections.Generic.List<string>()
@@ -56,30 +61,33 @@ module Console =
                 member _.ReadLine() =
                     Effect(fun _ _ ->
                         task {
-                            if input.Count > 0 then
-                                return Ok(Some(input.Dequeue()))
-                            else
-                                return Ok None
+                            let line =
+                                lock input (fun () ->
+                                    match input.TryDequeue() with
+                                    | true, line -> Some line
+                                    | false, _ -> None)
+
+                            return Ok line
                         })
 
                 member _.WriteLine(text) =
                     Effect(fun _ _ ->
                         task {
-                            output.Add(text)
+                            lock output (fun () -> output.Add(text))
                             return (Ok(): Result<unit, ConsoleError>)
                         })
 
                 member _.Write(text) =
                     Effect(fun _ _ ->
                         task {
-                            output.Add(text)
+                            lock output (fun () -> output.Add(text))
                             return (Ok(): Result<unit, ConsoleError>)
                         })
 
                 member _.Error(text) =
                     Effect(fun _ _ ->
                         task {
-                            errors.Add(text)
+                            lock errors (fun () -> errors.Add(text))
                             return (Ok(): Result<unit, ConsoleError>)
                         }) }
 

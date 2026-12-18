@@ -18,10 +18,25 @@ type private MemoEntry(start: unit -> obj) =
     member _.Built = built.Value
     member _.ClaimRelease() = Interlocked.Increment(&claims) = 1
 
-/// The layers built so far by one call to Layer.build / buildAndRun, keyed by layer identity.
+/// A shared layer is identified by the layer value (by reference) and the input it was built from
+/// (by Equals): the same layer composed onto two different inputs gives two instances.
+[<CustomEquality; NoComparison>]
+type private MemoKey =
+    { Layer: obj
+      Input: obj }
+
+    override this.Equals(other) =
+        match other with
+        | :? MemoKey as k -> obj.ReferenceEquals(this.Layer, k.Layer) && obj.Equals(this.Input, k.Input)
+        | _ -> false
+
+    override this.GetHashCode() =
+        HashCode.Combine(RuntimeHelpers.GetHashCode this.Layer, (if isNull this.Input then 0 else this.Input.GetHashCode()))
+
+/// The layers built so far by one call to Layer.build / buildAndRun.
 [<AllowNullLiteral>]
 type private MemoMap() =
-    member val Entries = ConcurrentDictionary<obj, MemoEntry>(ReferenceEqualityComparer.Instance)
+    member val Entries = ConcurrentDictionary<MemoKey, MemoEntry>()
 
 module Layer =
 
@@ -89,8 +104,16 @@ module Layer =
             | Choice2Of2 ex -> return! releaseAndRethrow ex release1
         }
 
-    /// Builds a layer inside the current build: a layer already built in this build (same
-    /// value) is shared instead of being built again, and is released once, by its first user.
+    /// Calls a layer's Build, turning a synchronous throw into a faulted (or cancelled) Task.
+    let private startBuild (layer: Layer<'RIn, 'E, 'ROut>) (rIn: 'RIn) (ct: CancellationToken) =
+        try
+            layer.Build rIn ct
+        with
+        | :? OperationCanceledException as oce -> Task.FromCanceled<_>(if oce.CancellationToken.IsCancellationRequested then oce.CancellationToken else CancellationToken(true))
+        | ex -> Task.FromException<_>(ex)
+
+    /// Builds a layer inside the current build: a layer already built in this build (same value,
+    /// same input) is shared instead of being built again, and is released once, by its first user.
     let private buildShared
         (layer: Layer<'RIn, 'E, 'ROut>)
         (rIn: 'RIn)
@@ -100,9 +123,10 @@ module Layer =
         let mutable marker = null
 
         if isNull memo || freshLayers.TryGetValue(layer, &marker) then
-            layer.Build rIn ct
+            startBuild layer rIn ct
         else
-            let entry = memo.Entries.GetOrAdd(box layer, fun _ -> MemoEntry(fun () -> box (layer.Build rIn ct)))
+            let key = { Layer = box layer; Input = box rIn }
+            let entry = memo.Entries.GetOrAdd(key, fun _ -> MemoEntry(fun () -> box (startBuild layer rIn ct)))
 
             task {
                 match! (entry.Built :?> Task<Result<'ROut * (unit -> Task<unit>), 'E>>) with

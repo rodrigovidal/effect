@@ -1,6 +1,7 @@
 namespace Eff
 
 open System
+open System.Threading
 open System.Threading.Tasks
 
 type ScheduleDecision =
@@ -20,6 +21,11 @@ module Schedule =
         if Double.IsNaN ms || ms >= longestDelay.TotalMilliseconds then longestDelay
         else TimeSpan.FromMilliseconds(max 0.0 ms)
 
+    /// baseDelay * 2^n, capped at longestDelay. A zero base stays zero however large n gets.
+    let private doubled (baseDelay: TimeSpan) (n: int) =
+        if baseDelay <= TimeSpan.Zero then TimeSpan.Zero
+        else cappedMs (baseDelay.TotalMilliseconds * Math.Pow(2.0, float n))
+
     let once<'A> : Schedule<'A> =
         { Step = fun _ n -> if n < 1 then Continue TimeSpan.Zero else Done }
 
@@ -35,12 +41,12 @@ module Schedule =
     /// Doubles the delay at each step: baseDelay, 2 * baseDelay, 4 * baseDelay, ... capped at
     /// longestDelay. Use maxDelay for a smaller cap.
     let exponential<'A> (baseDelay: TimeSpan) : Schedule<'A> =
-        { Step = fun _ n -> Continue(cappedMs (baseDelay.TotalMilliseconds * Math.Pow(2.0, float n))) }
+        { Step = fun _ n -> Continue(doubled baseDelay n) }
 
     let exponentialN<'A> (baseDelay: TimeSpan) (times: int) : Schedule<'A> =
         { Step = fun _ n ->
             if n < times then
-                Continue(cappedMs (baseDelay.TotalMilliseconds * Math.Pow(2.0, float n)))
+                Continue(doubled baseDelay n)
             else
                 Done }
 
@@ -63,69 +69,51 @@ module Schedule =
     let jitter (maxMs: float) (schedule: Schedule<'A>) : Schedule<'A> =
         schedule |> map (fun delay ->
             let jitterMs = Random.Shared.NextDouble() * maxMs
-            delay + TimeSpan.FromMilliseconds jitterMs)
+            cappedMs (delay.TotalMilliseconds + jitterMs))
 
 module EffectSchedule =
 
+    /// Runs f, asks the schedule about each outcome that decide maps to Some, and waits for the
+    /// delay before running again. Cancellation is checked between runs even when the schedule has
+    /// no delay, and a schedule that never waits yields every 1024 runs, so it can't keep the
+    /// caller's thread forever.
+    let private loop
+        (schedule: Schedule<'X>)
+        (decide: Result<'A, 'E> -> 'X voption)
+        (Effect f: Effect<'R, 'E, 'A>)
+        : Effect<'R, 'E, 'A> =
+        Effect(fun r ct ->
+            task {
+                let mutable attempt = 0
+                let mutable result = Unchecked.defaultof<Result<'A, 'E>>
+                let mutable keepGoing = true
+
+                while keepGoing do
+                    let! res = Runtime.invoke f r ct
+                    result <- res
+
+                    match decide res with
+                    | ValueNone -> keepGoing <- false
+                    | ValueSome x ->
+                        match schedule.Step x attempt with
+                        | Done -> keepGoing <- false
+                        | Continue delay ->
+                            ct.ThrowIfCancellationRequested()
+
+                            if delay > TimeSpan.Zero then
+                                do! Task.Delay(min delay Schedule.longestDelay, ct)
+                            elif attempt % 1024 = 1023 then
+                                do! Task.Yield()
+
+                            attempt <- attempt + 1
+
+                return result
+            })
+
+    /// Runs eff again after each typed error, as long as the schedule continues.
     let retry (schedule: Schedule<'E>) (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> =
-        let (Effect f) = eff
-        Effect(fun r ct ->
-            task {
-                let mutable attempt = 0
-                let mutable result = Unchecked.defaultof<Result<'A, 'E>>
-                let mutable keepGoing = true
+        loop schedule (function Error e -> ValueSome e | Ok _ -> ValueNone) eff
 
-                while keepGoing do
-                    let! res = f r ct
-                    result <- res
-
-                    match res with
-                    | Ok _ -> keepGoing <- false
-                    | Error e ->
-                        match schedule.Step e attempt with
-                        | Continue delay ->
-                            if delay > TimeSpan.Zero then
-                                do! Task.Delay(min delay Schedule.longestDelay, ct)
-                            attempt <- attempt + 1
-                        | Done -> keepGoing <- false
-
-                return result
-            })
-
+    /// Runs eff again after each success, as long as the schedule continues. Stops at the first error.
     let repeat (schedule: Schedule<'A>) (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> =
-        let (Effect f) = eff
-        Effect(fun r ct ->
-            task {
-                let mutable attempt = 0
-                let mutable result = Unchecked.defaultof<Result<'A, 'E>>
-                let mutable keepGoing = true
-
-                let! initial = f r ct
-                result <- initial
-
-                match initial with
-                | Error _ -> keepGoing <- false
-                | Ok a ->
-                    match schedule.Step a attempt with
-                    | Continue delay ->
-                        if delay > TimeSpan.Zero then
-                            do! Task.Delay(min delay Schedule.longestDelay, ct)
-                        attempt <- attempt + 1
-                    | Done -> keepGoing <- false
-
-                while keepGoing do
-                    let! res = f r ct
-                    result <- res
-
-                    match res with
-                    | Error _ -> keepGoing <- false
-                    | Ok a ->
-                        match schedule.Step a attempt with
-                        | Continue delay ->
-                            if delay > TimeSpan.Zero then
-                                do! Task.Delay(min delay Schedule.longestDelay, ct)
-                            attempt <- attempt + 1
-                        | Done -> keepGoing <- false
-
-                return result
-            })
+        loop schedule (function Ok a -> ValueSome a | Error _ -> ValueNone) eff

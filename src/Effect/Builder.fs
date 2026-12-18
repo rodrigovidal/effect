@@ -49,7 +49,10 @@ type EffectBuilder() =
             })
 
     member this.Using(resource: 'T when 'T :> System.IDisposable, body: 'T -> Effect<'R, 'E, 'A>) : Effect<'R, 'E, 'A> =
-        this.TryFinally(body resource, fun () ->
+        // The body is built inside the effect, so a throw while building it still disposes.
+        let usage = Effect(fun r ct -> let (Effect g) = body resource in g r ct)
+
+        this.TryFinally(usage, fun () ->
             if not (isNull (box resource)) then
                 resource.Dispose())
 
@@ -61,6 +64,7 @@ type EffectBuilder() =
                 use enumerator = sequence.GetEnumerator()
 
                 while error.IsNone && enumerator.MoveNext() do
+                    ct.ThrowIfCancellationRequested()
                     let (Effect f) = body enumerator.Current
 
                     match! Runtime.invoke f r ct with
@@ -78,6 +82,7 @@ type EffectBuilder() =
                 let mutable error = None
 
                 while error.IsNone && guard () do
+                    ct.ThrowIfCancellationRequested()
                     let (Effect f) = body
 
                     match! Runtime.invoke f r ct with

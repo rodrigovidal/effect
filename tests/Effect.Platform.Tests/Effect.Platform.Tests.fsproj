@@ -11,6 +11,7 @@
     <Compile Include="ConsoleTests.fs" />
     <Compile Include="HttpClientTests.fs" />
     <Compile Include="PlatformSafetyTests.fs" />
+    <Compile Include="ReviewRegressionTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

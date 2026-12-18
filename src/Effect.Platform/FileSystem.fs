@@ -36,22 +36,37 @@ module FileSystem =
         | :? IOException as e -> Some(IOError e.Message)
         | _ -> None
 
-    let private io (path: string) (run: CancellationToken -> Task<'A>) : Effect<'R, FileSystemError, 'A> =
+    /// Runs an operation, mapping I/O exceptions to typed errors about pathOf (), which is only
+    /// worked out when an error occurs, at run time.
+    let private ioAbout (pathOf: unit -> string) (run: CancellationToken -> Task<'A>) : Effect<'R, FileSystemError, 'A> =
         Effect(fun _ ct ->
             task {
                 try
                     let! result = run ct
                     return Ok result
-                with ex when (toError path ex).IsSome ->
-                    return Error (toError path ex).Value
+                with ex when (toError "" ex).IsSome ->
+                    return Error (toError (pathOf ()) ex).Value
             })
+
+    let private io (path: string) run = ioAbout (fun () -> path) run
 
     let private ioSync (path: string) (run: unit -> 'A) : Effect<'R, FileSystemError, 'A> =
         io path (fun _ -> Task.FromResult(run ()))
 
-    /// For two-path operations: blame the source when it is missing, the destination otherwise.
-    let private blame (source: string) (dest: string) =
-        if File.Exists source then dest else source
+    /// For two-path operations (Copy, Move): the source when it can't be opened for reading
+    /// (missing, no permission), the destination otherwise.
+    let private blame (source: string) (dest: string) () =
+        let sourceReadable =
+            try
+                use _ = File.OpenRead(source)
+                true
+            with _ ->
+                false
+
+        if sourceReadable then dest else source
+
+    let private ioTwoPaths (source: string) (dest: string) (run: unit -> unit) : Effect<'R, FileSystemError, unit> =
+        ioAbout (blame source dest) (fun _ -> Task.FromResult(run ()))
 
     let live : IFileSystem =
         { new IFileSystem with
@@ -70,8 +85,8 @@ module FileSystem =
             member _.AppendText(path, content) = io path (fun ct -> task { do! File.AppendAllTextAsync(path, content, ct) })
             member _.Exists(path) = ioSync path (fun () -> File.Exists(path))
             member _.Delete(path) = ioSync path (fun () -> File.Delete(path))
-            member _.Copy(source, dest) = ioSync (blame source dest) (fun () -> File.Copy(source, dest, true))
-            member _.Move(source, dest) = ioSync (blame source dest) (fun () -> File.Move(source, dest, true))
+            member _.Copy(source, dest) = ioTwoPaths source dest (fun () -> File.Copy(source, dest, true))
+            member _.Move(source, dest) = ioTwoPaths source dest (fun () -> File.Move(source, dest, true))
             member _.CreateDirectory(path) = ioSync path (fun () -> Directory.CreateDirectory(path) |> ignore)
             member _.ListFiles(path) = ioSync path (fun () -> Directory.GetFiles(path) |> List.ofArray)
             member _.ListDirectories(path) = ioSync path (fun () -> Directory.GetDirectories(path) |> List.ofArray) }

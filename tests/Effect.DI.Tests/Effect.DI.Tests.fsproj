@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <Compile Include="LayerTests.fs" />
+    <Compile Include="ReviewRegressionTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

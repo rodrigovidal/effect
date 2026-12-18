@@ -47,10 +47,18 @@ type TestClock() =
         Effect(fun _ ct ->
             task {
                 let tcs = TaskCompletionSource<unit>()
-                let wake = lock lockObj (fun () ->
-                    let wake = wakeTimeFrom currentTime
-                    addSleeper wake tcs
-                    wake)
+
+                // A wake time that is not in the future (Sleep 0, a negative duration) is due now.
+                let wake =
+                    lock lockObj (fun () ->
+                        let wake = wakeTimeFrom currentTime
+
+                        if wake <= currentTime then
+                            tcs.TrySetResult(()) |> ignore
+                        else
+                            addSleeper wake tcs
+
+                        wake)
 
                 // A cancelled sleep is forgotten, so it doesn't count as pending any more.
                 use _ =

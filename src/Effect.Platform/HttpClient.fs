@@ -16,7 +16,9 @@ type IHttpClient =
     abstract Post<'R> : url: string * content: HttpContent -> Effect<'R, HttpError, HttpResponseMessage>
     abstract Put<'R> : url: string * content: HttpContent -> Effect<'R, HttpError, HttpResponseMessage>
     abstract Delete<'R> : url: string -> Effect<'R, HttpError, HttpResponseMessage>
-    abstract Send<'R> : request: HttpRequestMessage -> Effect<'R, HttpError, HttpResponseMessage>
+    /// Sends the request createRequest builds. A request message can be sent only once, so it is
+    /// built anew on every run of the effect, which lets the effect be retried or repeated.
+    abstract Send<'R> : createRequest: (unit -> HttpRequestMessage) -> Effect<'R, HttpError, HttpResponseMessage>
 
 module Http =
 
@@ -51,26 +53,38 @@ module Http =
             member _.Put(url, content) = request url (fun ct -> client.PutAsync(url, content, ct))
             member _.Delete(url) = request url (fun ct -> client.DeleteAsync(url, ct))
 
-            member _.Send(req) =
-                request (req.RequestUri |> Option.ofObj |> Option.map string |> Option.defaultValue "") (fun ct ->
-                    client.SendAsync(req, ct)) }
+            member _.Send(createRequest) =
+                Effect(fun r ct ->
+                    let req = createRequest ()
+
+                    // The URL as it is sent: a relative URI is resolved against the client's BaseAddress.
+                    let url =
+                        match req.RequestUri, client.BaseAddress with
+                        | null, null -> ""
+                        | null, baseAddress -> string baseAddress
+                        | uri, baseAddress when not uri.IsAbsoluteUri && not (isNull baseAddress) -> string (Uri(baseAddress, uri))
+                        | uri, _ -> string uri
+
+                    let (Effect send) = request url (fun ct -> client.SendAsync(req, ct))
+                    send r ct) }
 
     let get (url: string) (client: IHttpClient) = client.Get(url)
     let post (url: string) (content: HttpContent) (client: IHttpClient) = client.Post(url, content)
     let put (url: string) (content: HttpContent) (client: IHttpClient) = client.Put(url, content)
     let delete (url: string) (client: IHttpClient) = client.Delete(url)
-    let send (request: HttpRequestMessage) (client: IHttpClient) = client.Send(request)
+    let send (createRequest: unit -> HttpRequestMessage) (client: IHttpClient) = client.Send(createRequest)
 
-    /// Reads the body. A failure while reading becomes RequestFailed; cancellation of the effect
-    /// itself propagates as OperationCanceledException.
+    /// Reads the body. A network or I/O failure while reading becomes RequestFailed; anything else
+    /// (a disposed response, cancellation of the effect) propagates.
     let private readBody (read: CancellationToken -> Task<'A>) : Effect<'R, HttpError, 'A> =
         Effect(fun _ ct ->
             task {
                 try
                     let! body = read ct
                     return Ok body
-                with ex when not (ex :? OperationCanceledException && ct.IsCancellationRequested) ->
-                    return Error(RequestFailed(ex.Message, None))
+                with
+                | :? HttpRequestException as ex -> return Error(RequestFailed(ex.Message, None))
+                | :? IO.IOException as ex -> return Error(RequestFailed(ex.Message, None))
             })
 
     let getText (response: HttpResponseMessage) : Effect<'R, HttpError, string> =

@@ -229,7 +229,7 @@ let client = Http.fromHttpClient (new HttpClient())
 
 let fetchUser =
     effect {
-        let! response = client.Get "https://api.example.com/users/1"
+        use! response = client.Get "https://api.example.com/users/1" // yours to dispose
         let! body = Http.getText response
         return body
     }
@@ -325,15 +325,15 @@ Delays are capped at `Schedule.longestDelay` (about 49 days, the most `Task.Dela
 | `Ref` | `make`, `get`, `set`, `update`, `modify`, `getAndSet`, `updateAndGet` |
 | `Deferred` | `make`, `succeed`, `fail`, `await`, `poll`, `state` |
 | `Queue` | `bounded`, `unbounded`, `put`, `take`, `offer`, `poll`, `size`, `isEmpty`, `isFull` |
-| `Stream` | `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `map`, `filter`, `flatMap`, `take`, `drop`, `grouped`, `throttle`, `merge`, `runCollect`, `runForEach`, `runFold`, `runDrain` |
+| `Stream` | `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `map`, `filter`, `flatMap`, `take`, `drop`, `grouped`, `throttle`, `merge`, `mergeAll`, `runCollect`, `runForEach`, `runFold`, `runDrain` |
 | `TestClock` | `Sleep`, `SleepTimeSpan`, `Advance`, `AdvanceByMillis`, `Set`, `WaitForSleepers` |
-| Combinators | `zipPar`, `forEachPar` / `collectAllPar` (bounded parallelism), `raceAll` (first success), `raceFirst` (first result), `timeout`, `supervised` |
+| Combinators | `zipPar` (the first failure cancels the other), `forEachPar` / `collectAllPar` (bounded parallelism), `raceAll` (first success), `raceFirst` (first result), `timeout`, `supervised` (children are cancelled and awaited when the parent ends) |
 
 ### Platform
 
 | Service | Interface | Operations |
 |---|---|---|
-| `Http` | `IHttpClient` | `get`, `post`, `put`, `delete`, `send`, `getText`, `getBytes`, `getStream` |
+| `Http` | `IHttpClient` | `get`, `post`, `put`, `delete`, `send` (takes a function that builds the request, so it can be retried), `getText`, `getBytes`, `getStream` |
 | `FileSystem` | `IFileSystem` | `readAllText`, `readAllBytes`, `readLines`, `writeAllText`, `writeAllBytes`, `appendText`, `exists`, `delete`, `copy`, `move`, `createDirectory`, `listFiles`, `listDirectories` |
 | `Console` | `IConsole` | `readLine`, `writeLine`, `write`, `writeError`, `testConsole` |
 

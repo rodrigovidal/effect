@@ -37,22 +37,24 @@ let ``Deferred.succeed returns without running the waiter's continuation inline`
 
 /// T1: a sleeper that sleeps again when woken must not break Advance
 [<Fact>]
-let ``TestClock.Advance survives a sleeper that sleeps again at the same instant`` () =
+let ``TestClock.Advance survives a sleeper that sleeps again when woken`` () =
     task {
         let clock = TestClock()
 
         let sleeper: Effect<unit, RErr, unit> =
             effect {
-                do! clock.Sleep 0
-                do! clock.Sleep 0
+                do! clock.Sleep 10
+                do! clock.Sleep 10
             }
 
         let running = Effect.run () sleeper
         let! ready = clock.WaitForSleepers 1
         Assert.True ready
 
-        clock.Advance TimeSpan.Zero
-        clock.Advance TimeSpan.Zero
+        clock.AdvanceByMillis 10
+        let! again = clock.WaitForSleepers 1
+        Assert.True again
+        clock.AdvanceByMillis 10
 
         let! result = running
         Assert.Equal(Ok(), result)

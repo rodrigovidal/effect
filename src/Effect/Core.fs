@@ -222,8 +222,14 @@ module Effect =
 
     /// Runs eff, then always runs finalizer: after a success, a typed error, a defect or
     /// cancellation. The finalizer gets a token that is not cancelled, so cleanup runs to the end.
-    /// The outcome of eff wins over a failing finalizer, except that a finalizer error replaces a
-    /// success, and when both throw the result is an AggregateException holding both exceptions.
+    ///
+    /// Outcomes, eff first:
+    ///   * success + finalizer Ok    -> the success
+    ///   * success + finalizer Error -> the finalizer's error
+    ///   * Error + finalizer Ok or Error -> eff's error
+    ///   * any outcome + finalizer throws -> the finalizer's exception (a failed cleanup is a
+    ///     defect and is never hidden), or, when eff threw or was cancelled too, an
+    ///     AggregateException holding both exceptions
     let ensuring (finalizer: Effect<'R, 'E, unit>) (Effect f) : Effect<'R, 'E, 'A> =
         let (Effect fin) = finalizer
 
@@ -268,12 +274,15 @@ module Effect =
         acquire
         |> flatMap (fun resource ->
             let usage = Effect(fun r ct -> let (Effect u) = useResource resource in u r ct)
-            usage |> ensuring (release resource))
+            // release is called only when the use is over, so code in it outside its effect runs last.
+            let releasing = Effect(fun r ct -> let (Effect rel) = release resource in rel r ct)
+            usage |> ensuring releasing)
 
     let ignore (Effect g: Effect<'R, 'E, 'A>) : Effect<'R, 'E, unit> =
         Effect(fun r ct -> Runtime.bindTask (Runtime.invoke g r ct) (fun _ -> Cached<'R, 'E>.UnitTask) Runtime.error)
 
     /// Runs f on each item in order, stopping at the first error. Linear in the length of the list.
+    /// Cancellation is checked before each item.
     let forEach (items: 'A list) (f: 'A -> Effect<'R, 'E, 'B>) : Effect<'R, 'E, 'B list> =
         Effect(fun r ct ->
             task {
@@ -282,6 +291,7 @@ module Effect =
                 let mutable error = ValueNone
 
                 while error.IsNone && not remaining.IsEmpty do
+                    ct.ThrowIfCancellationRequested()
                     let (Effect g) = f remaining.Head
                     remaining <- remaining.Tail
 

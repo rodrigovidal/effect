@@ -126,11 +126,11 @@ let ``send with custom request`` () =
                 receivedMethod <- req.Method.Method
                 new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent("custom")))
 
-        let request = new HttpRequestMessage(HttpMethod.Patch, "http://test.com/api/1")
-        request.Content <- new StringContent("patch-data")
+        let createRequest () =
+            new HttpRequestMessage(HttpMethod.Patch, "http://test.com/api/1", Content = new StringContent("patch-data"))
 
         let! result =
-            client.Send request
+            client.Send createRequest
             |> Effect.flatMap Http.getText
             |> Effect.run ()
 

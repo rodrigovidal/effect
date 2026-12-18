@@ -534,74 +534,78 @@ module Stream =
 
     // ── Merge ───────────────────────────────────────────────────
 
-    /// Runs both streams concurrently and emits their items as they come, one at a time.
-    /// The first typed error or defect stops the other stream; merge returns only once both
-    /// have stopped, so neither keeps emitting afterwards.
-    let merge (Stream run1) (Stream run2) : Stream<'R, 'E, 'A> =
-        Stream(fun r ct emit ->
-            task {
-                use gate = new SemaphoreSlim(1, 1)
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                let stopped = ref false
-
-                let safeEmit a =
-                    task {
-                        do! gate.WaitAsync(cts.Token)
-
-                        try
-                            if stopped.Value then
-                                return false
-                            else
-                                let! wantsMore = emit a
-
-                                if not wantsMore then
-                                    // The consumer is done: stop the other stream too.
-                                    stopped.Value <- true
-                                    cts.Cancel()
-
-                                return wantsMore
-                        finally
-                            gate.Release() |> ignore
-                    }
-
-                let start (run: 'R -> CancellationToken -> ('A -> Task<bool>) -> Task<Result<unit, 'E>>) =
-                    Task.Run<Result<unit, 'E>>(fun () -> run r cts.Token safeEmit)
-
-                let t1 = start run1
-                let t2 = start run2
-
-                // When the first one to finish failed, stop the other one.
-                let! first = Task.WhenAny(t1, t2)
-
-                let failed =
-                    not first.IsCompletedSuccessfully
-                    || (match first.Result with
-                        | Error _ -> true
-                        | Ok() -> false)
-
-                if failed then
-                    cts.Cancel()
-
-                let second = if first = t1 then t2 else t1
-                let! firstOutcome = attempt (fun () -> first)
-                let! secondOutcome = attempt (fun () -> second)
-
-                ct.ThrowIfCancellationRequested()
-
-                // A stream we cancelled ourselves ends with OperationCanceledException: not a failure.
-                let ours (ex: exn) =
-                    ex :? OperationCanceledException && cts.IsCancellationRequested
-
-                match firstOutcome, secondOutcome with
-                | Choice2Of2 ex, _ when not (ours ex) -> return rethrow ex
-                | Choice1Of2(Error e), _ -> return Error e
-                | _, Choice2Of2 ex when not (ours ex) -> return rethrow ex
-                | _, Choice1Of2(Error e) -> return Error e
-                | _ -> return Ok()
-            })
-
+    /// Runs every stream at the same time, emitting their items as they come, one at a time.
+    /// The first stream to fail (typed error or defect) cancels the others; when the consumer
+    /// stops, all of them are cancelled. Every stream has ended before mergeAll returns.
     let mergeAll (streams: Stream<'R, 'E, 'A> list) : Stream<'R, 'E, 'A> =
         match streams with
         | [] -> empty
         | [ s ] -> s
-        | first :: rest -> rest |> List.fold (fun acc s -> merge acc s) first
+        | _ ->
+            Stream(fun r ct emit ->
+                task {
+                    use gate = new SemaphoreSlim(1, 1)
+                    use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                    let stopped = ref false
+                    let failureLock = obj ()
+                    let failure: Choice<Result<unit, 'E>, exn> voption ref = ref ValueNone
+
+                    let safeEmit a =
+                        task {
+                            do! gate.WaitAsync(cts.Token)
+
+                            try
+                                if Volatile.Read(&stopped.contents) then
+                                    return false
+                                else
+                                    let! wantsMore = emit a
+
+                                    if not wantsMore then
+                                        // The consumer is done: stop every stream.
+                                        Volatile.Write(&stopped.contents, true)
+                                        cts.Cancel()
+
+                                    return wantsMore
+                            finally
+                                gate.Release() |> ignore
+                        }
+
+                    // Runs one stream and records it if it is the first to fail.
+                    let runOne (Stream run) : Task<unit> =
+                        task {
+                            let! outcome = attempt (fun () -> Task.Run<Result<unit, 'E>>(fun () -> run r cts.Token safeEmit))
+
+                            let isFailure =
+                                match outcome with
+                                | Choice1Of2(Ok()) -> false
+                                | Choice1Of2(Error _) -> true
+                                // A stream we cancelled ourselves ends with OperationCanceledException: not a failure.
+                                | Choice2Of2 ex -> not (ex :? OperationCanceledException && cts.IsCancellationRequested)
+
+                            if isFailure then
+                                let first =
+                                    lock failureLock (fun () ->
+                                        if failure.Value.IsNone then
+                                            failure.Value <- ValueSome outcome
+                                            true
+                                        else
+                                            false)
+
+                                if first then
+                                    Volatile.Write(&stopped.contents, true)
+                                    cts.Cancel()
+                        }
+
+                    let! _ = Task.WhenAll(streams |> List.map runOne)
+
+                    ct.ThrowIfCancellationRequested()
+
+                    match failure.Value with
+                    | ValueSome(Choice2Of2 ex) -> return rethrow ex
+                    | ValueSome(Choice1Of2 result) -> return result
+                    | ValueNone -> return Ok()
+                })
+
+    /// Runs both streams at the same time; see mergeAll.
+    let merge (s1: Stream<'R, 'E, 'A>) (s2: Stream<'R, 'E, 'A>) : Stream<'R, 'E, 'A> = mergeAll [ s1; s2 ]
+
