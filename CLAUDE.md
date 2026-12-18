@@ -58,7 +58,7 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 - **Stack-safe, allocation-light runtime** (`Runtime` module in Core.fs): every combinator runs inner effects through `Runtime.invoke`, which turns synchronous throws into faulted tasks and hops to a fresh thread-pool stack when `RuntimeHelpers.TryEnsureSufficientExecutionStack()` fails. `Runtime.bindTask` continues already-completed tasks without a `task { }` state machine. New combinators should use both instead of `task { match! f r ct ... }`.
 - **`Effect` is a struct single-case union**, so wrapping a function costs no extra allocation (about 20% faster on bind chains, Ref and Queue). Because that makes the packages binary-coupled, `src/Directory.Build.targets` pins every inter-package NuGet dependency to the exact version (`[x]`): the four packages are always released and upgraded together.
 - **Queue wraps Channel<T>**: `System.Threading.Channels` under the hood for performance.
-- **Push-based Stream**: `Stream<'R,'E,'A>` uses an emit callback for natural backpressure.
+- **Push-based Stream**: `Stream<'R,'E,'A>` uses an emit callback for natural backpressure. `emit` returns `Task<bool>` ("want more?"): early termination (`take`, `takeWhile`, `runHead`, an error in `mapEffect`) returns `false` instead of cancelling. The token means only real cancellation, and producers end with `OperationCanceledException`, never a partial `Ok`. Synchronous producer loops yield every 1024 items so an infinite stream can't block its caller.
 - **Opaque concurrent types**: `Ref`, `Deferred`, `Queue` are classes with private state to prevent bypassing thread-safety.
 
 ## File Compile Order (F# requires explicit ordering)

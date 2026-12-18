@@ -1,16 +1,51 @@
 namespace Eff
 
 open System
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 
 /// A lazy, push-based async sequence with typed errors, environment, and cancellation.
-/// The emit callback provides natural backpressure — it returns Task<unit> so the
-/// producer waits for the consumer before emitting the next item.
+///
+/// The producer calls emit for each item and awaits it, which gives natural backpressure.
+/// emit answers whether the consumer wants more items: when it returns false, the producer
+/// stops and completes with Ok. This is how take, takeWhile and runHead end a stream early.
+///
+/// The CancellationToken only means real cancellation: producers check it between items and
+/// end with an OperationCanceledException, never with a partial Ok.
 type Stream<'R, 'E, 'A> =
-    Stream of ('R -> CancellationToken -> ('A -> Task<unit>) -> Task<Result<unit, 'E>>)
+    Stream of ('R -> CancellationToken -> ('A -> Task<bool>) -> Task<Result<unit, 'E>>)
+
+/// Shared pieces of the stream implementation.
+module internal StreamRuntime =
+
+    let more: Task<bool> = Task.FromResult true
+    let stop: Task<bool> = Task.FromResult false
+
+    /// A producer looping over synchronous items yields the thread this often, so an infinite
+    /// synchronous stream returns control to its caller and can still be cancelled.
+    [<Literal>]
+    let YieldEvery = 1024
+
+    /// Runs f, capturing a synchronous or asynchronous exception as a value.
+    let attempt (t: unit -> Task<'T>) : Task<Choice<'T, exn>> =
+        task {
+            try
+                let! value = t ()
+                return Choice1Of2 value
+            with ex ->
+                return Choice2Of2 ex
+        }
+
+    let rethrow (ex: exn) : 'T =
+        ExceptionDispatchInfo.Capture(ex).Throw()
+        Unchecked.defaultof<'T>
 
 module Stream =
+
+    open StreamRuntime
+
+    let private ok<'E> : Task<Result<unit, 'E>> = Task.FromResult(Ok())
 
     // ── Constructors ────────────────────────────────────────────
 
@@ -18,9 +53,10 @@ module Stream =
         Stream(fun _ _ _ -> Task.FromResult(Ok(): Result<unit, 'E>))
 
     let succeed (a: 'A) : Stream<'R, 'E, 'A> =
-        Stream(fun _ _ emit ->
+        Stream(fun _ ct emit ->
             task {
-                do! emit a
+                ct.ThrowIfCancellationRequested()
+                let! _ = emit a
                 return (Ok(): Result<unit, 'E>)
             })
 
@@ -30,11 +66,19 @@ module Stream =
     let fromList (items: 'A list) : Stream<'R, 'E, 'A> =
         Stream(fun _ ct emit ->
             task {
-                let mutable i = 0
+                let mutable remaining = items
+                let mutable go = true
+                let mutable steps = 0
 
-                while i < items.Length && not ct.IsCancellationRequested do
-                    do! emit items.[i]
-                    i <- i + 1
+                while go && not remaining.IsEmpty do
+                    ct.ThrowIfCancellationRequested()
+                    let! wantsMore = emit remaining.Head
+                    remaining <- remaining.Tail
+                    go <- wantsMore
+                    steps <- steps + 1
+
+                    if steps % YieldEvery = 0 then
+                        do! Task.Yield()
 
                 return (Ok(): Result<unit, 'E>)
             })
@@ -43,9 +87,17 @@ module Stream =
         Stream(fun _ ct emit ->
             task {
                 use enumerator = items.GetEnumerator()
+                let mutable go = true
+                let mutable steps = 0
 
-                while enumerator.MoveNext() && not ct.IsCancellationRequested do
-                    do! emit enumerator.Current
+                while go && enumerator.MoveNext() do
+                    ct.ThrowIfCancellationRequested()
+                    let! wantsMore = emit enumerator.Current
+                    go <- wantsMore
+                    steps <- steps + 1
+
+                    if steps % YieldEvery = 0 then
+                        do! Task.Yield()
 
                 return (Ok(): Result<unit, 'E>)
             })
@@ -57,7 +109,7 @@ module Stream =
             task {
                 match! f r ct with
                 | Ok a ->
-                    do! emit a
+                    let! _ = emit a
                     return Ok()
                 | Error e -> return Error e
             })
@@ -66,10 +118,16 @@ module Stream =
         Stream(fun _ ct emit ->
             task {
                 let mutable i = 0
+                let mutable go = true
 
-                while i < count && not ct.IsCancellationRequested do
-                    do! emit (start + i)
+                while go && i < count do
+                    ct.ThrowIfCancellationRequested()
+                    let! wantsMore = emit (start + i)
+                    go <- wantsMore
                     i <- i + 1
+
+                    if i % YieldEvery = 0 then
+                        do! Task.Yield()
 
                 return (Ok(): Result<unit, 'E>)
             })
@@ -78,238 +136,207 @@ module Stream =
         Stream(fun _ ct emit ->
             task {
                 let mutable state = seed
-                let mutable keepGoing = true
+                let mutable go = true
+                let mutable steps = 0
 
-                while keepGoing && not ct.IsCancellationRequested do
+                while go do
+                    ct.ThrowIfCancellationRequested()
+
                     match f state with
                     | Some(a, nextState) ->
-                        do! emit a
+                        let! wantsMore = emit a
                         state <- nextState
-                    | None -> keepGoing <- false
+                        go <- wantsMore
+                        steps <- steps + 1
+
+                        if steps % YieldEvery = 0 then
+                            do! Task.Yield()
+                    | None -> go <- false
 
                 return (Ok(): Result<unit, 'E>)
             })
 
-    let repeatEffect (eff: Effect<'R, 'E, 'A>) : Stream<'R, 'E, 'A> =
+    let private repeatUpTo (limit: int option) (eff: Effect<'R, 'E, 'A>) : Stream<'R, 'E, 'A> =
         let (Effect f) = eff
 
         Stream(fun r ct emit ->
             task {
                 let mutable error = None
-
-                while error.IsNone && not ct.IsCancellationRequested do
-                    match! f r ct with
-                    | Ok a -> do! emit a
-                    | Error e -> error <- Some e
-
-                match error with
-                | Some e -> return Error e
-                | None -> return Ok()
-            })
-
-    let repeatEffectN (n: int) (eff: Effect<'R, 'E, 'A>) : Stream<'R, 'E, 'A> =
-        let (Effect f) = eff
-
-        Stream(fun r ct emit ->
-            task {
-                let mutable error = None
+                let mutable go = true
                 let mutable i = 0
 
-                while i < n && error.IsNone && not ct.IsCancellationRequested do
+                while go && error.IsNone && (limit.IsNone || i < limit.Value) do
+                    ct.ThrowIfCancellationRequested()
+
                     match! f r ct with
                     | Ok a ->
-                        do! emit a
+                        let! wantsMore = emit a
+                        go <- wantsMore
                         i <- i + 1
+
+                        if i % YieldEvery = 0 then
+                            do! Task.Yield()
                     | Error e -> error <- Some e
 
                 match error with
                 | Some e -> return Error e
                 | None -> return Ok()
             })
+
+    /// Runs eff again and again, emitting each result, until it fails or the consumer stops.
+    let repeatEffect (eff: Effect<'R, 'E, 'A>) : Stream<'R, 'E, 'A> = repeatUpTo None eff
+
+    let repeatEffectN (n: int) (eff: Effect<'R, 'E, 'A>) : Stream<'R, 'E, 'A> = repeatUpTo (Some n) eff
 
     // ── Transforms ──────────────────────────────────────────────
 
     let map (f: 'A -> 'B) (Stream run) : Stream<'R, 'E, 'B> =
         Stream(fun r ct emit -> run r ct (fun a -> emit (f a)))
 
+    /// Runs f on each item. The first typed error stops the stream and becomes its result.
     let mapEffect (f: 'A -> Effect<'R, 'E, 'B>) (Stream run) : Stream<'R, 'E, 'B> =
         Stream(fun r ct emit ->
             task {
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                let mutable error = None
+                let error = ref None
 
-                let wrappedEmit a =
-                    task {
-                        if error.IsNone then
-                            let (Effect eff) = f a
+                let! result =
+                    run r ct (fun a ->
+                        task {
+                            let (Effect g) = f a
 
-                            match! eff r cts.Token with
-                            | Ok b -> do! emit b
+                            match! g r ct with
+                            | Ok b -> return! emit b
                             | Error e ->
-                                error <- Some e
-                                cts.Cancel()
-                    }
+                                error.Value <- Some e
+                                return false
+                        })
 
-                try
-                    let! result = run r cts.Token wrappedEmit
-
-                    match error with
-                    | Some e -> return Error e
-                    | None -> return result
-                with :? OperationCanceledException when error.IsSome ->
-                    return Error error.Value
+                match error.Value with
+                | Some e -> return Error e
+                | None -> return result
             })
 
     let filter (predicate: 'A -> bool) (Stream run) : Stream<'R, 'E, 'A> =
-        Stream(fun r ct emit ->
-            run r ct (fun a ->
-                if predicate a then emit a
-                else task { () }))
+        Stream(fun r ct emit -> run r ct (fun a -> if predicate a then emit a else more))
 
     let filterEffect (predicate: 'A -> Effect<'R, 'E, bool>) (Stream run) : Stream<'R, 'E, 'A> =
         Stream(fun r ct emit ->
             task {
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                let mutable error = None
+                let error = ref None
 
-                let wrappedEmit a =
-                    task {
-                        if error.IsNone then
-                            let (Effect eff) = predicate a
+                let! result =
+                    run r ct (fun a ->
+                        task {
+                            let (Effect g) = predicate a
 
-                            match! eff r cts.Token with
-                            | Ok true -> do! emit a
-                            | Ok false -> ()
+                            match! g r ct with
+                            | Ok true -> return! emit a
+                            | Ok false -> return true
                             | Error e ->
-                                error <- Some e
-                                cts.Cancel()
-                    }
+                                error.Value <- Some e
+                                return false
+                        })
 
-                try
-                    let! result = run r cts.Token wrappedEmit
-
-                    match error with
-                    | Some e -> return Error e
-                    | None -> return result
-                with :? OperationCanceledException when error.IsSome ->
-                    return Error error.Value
+                match error.Value with
+                | Some e -> return Error e
+                | None -> return result
             })
 
+    /// The first n items. The upstream stops as soon as the n-th item is emitted; with n <= 0
+    /// it doesn't run at all.
     let take (n: int) (Stream run) : Stream<'R, 'E, 'A> =
         Stream(fun r ct emit ->
-            task {
-                let mutable count = 0
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+            if n <= 0 then
+                ok
+            else
+                let count = ref 0
 
-                let wrappedEmit a =
+                run r ct (fun a ->
                     task {
-                        if count < n then
-                            do! emit a
-                            count <- count + 1
-
-                            if count >= n then
-                                cts.Cancel()
-                    }
-
-                try
-                    let! result = run r cts.Token wrappedEmit
-
-                    match result with
-                    | Ok () -> return Ok()
-                    | Error e -> return Error e
-                with :? OperationCanceledException when count >= n ->
-                    return Ok()
-            })
+                        count.Value <- count.Value + 1
+                        let! wantsMore = emit a
+                        return wantsMore && count.Value < n
+                    }))
 
     let drop (n: int) (Stream run) : Stream<'R, 'E, 'A> =
         Stream(fun r ct emit ->
-            let mutable count = 0
+            let count = ref 0
 
             run r ct (fun a ->
-                count <- count + 1
-
-                if count > n then emit a
-                else task { () }))
+                count.Value <- count.Value + 1
+                if count.Value > n then emit a else more))
 
     let takeWhile (predicate: 'A -> bool) (Stream run) : Stream<'R, 'E, 'A> =
-        Stream(fun r ct emit ->
-            task {
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                let mutable stopped = false
-
-                let wrappedEmit a =
-                    task {
-                        if predicate a then
-                            do! emit a
-                        else
-                            stopped <- true
-                            cts.Cancel()
-                    }
-
-                try
-                    let! result = run r cts.Token wrappedEmit
-
-                    match result with
-                    | Ok () -> return Ok()
-                    | Error e -> return Error e
-                with :? OperationCanceledException when stopped ->
-                    return Ok()
-            })
+        Stream(fun r ct emit -> run r ct (fun a -> if predicate a then emit a else stop))
 
     let scan (seed: 'S) (f: 'S -> 'A -> 'S) (Stream run) : Stream<'R, 'E, 'S> =
         Stream(fun r ct emit ->
-            let mutable state = seed
-
             task {
-                do! emit state
+                let state = ref seed
+                let! wantsMore = emit seed
 
-                return!
-                    run r ct (fun a ->
-                        state <- f state a
-                        emit state)
+                if not wantsMore then
+                    return Ok()
+                else
+                    return!
+                        run r ct (fun a ->
+                            state.Value <- f state.Value a
+                            emit state.Value)
             })
 
     let concat (Stream run1) (Stream run2) : Stream<'R, 'E, 'A> =
         Stream(fun r ct emit ->
             task {
-                match! run1 r ct emit with
-                | Ok () -> return! run2 r ct emit
+                let stopped = ref false
+
+                let tracked a =
+                    task {
+                        let! wantsMore = emit a
+                        if not wantsMore then stopped.Value <- true
+                        return wantsMore
+                    }
+
+                match! run1 r ct tracked with
+                | Ok() when stopped.Value -> return Ok()
+                | Ok() -> return! run2 r ct emit
                 | Error e -> return Error e
             })
 
     let flatMap (f: 'A -> Stream<'R, 'E, 'B>) (Stream run) : Stream<'R, 'E, 'B> =
         Stream(fun r ct emit ->
             task {
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                let mutable error = None
+                let error = ref None
+                let stopped = ref false
 
-                let wrappedEmit a =
+                let inner b =
                     task {
-                        if error.IsNone then
-                            let (Stream innerRun) = f a
-
-                            match! innerRun r cts.Token emit with
-                            | Ok () -> ()
-                            | Error e ->
-                                error <- Some e
-                                cts.Cancel()
+                        let! wantsMore = emit b
+                        if not wantsMore then stopped.Value <- true
+                        return wantsMore
                     }
 
-                try
-                    let! result = run r cts.Token wrappedEmit
+                let! result =
+                    run r ct (fun a ->
+                        task {
+                            let (Stream innerRun) = f a
 
-                    match error with
-                    | Some e -> return Error e
-                    | None -> return result
-                with :? OperationCanceledException when error.IsSome ->
-                    return Error error.Value
+                            match! innerRun r ct inner with
+                            | Ok() -> return not stopped.Value
+                            | Error e ->
+                                error.Value <- Some e
+                                return false
+                        })
+
+                match error.Value with
+                | Some e -> return Error e
+                | None -> return result
             })
 
     let mapError (f: 'E1 -> 'E2) (Stream run) : Stream<'R, 'E2, 'A> =
         Stream(fun r ct emit ->
             task {
                 match! run r ct emit with
-                | Ok () -> return Ok()
+                | Ok() -> return Ok()
                 | Error e -> return Error(f e)
             })
 
@@ -319,26 +346,35 @@ module Stream =
             f a
             a)
 
+    /// Chunks of size items; the last chunk may be smaller. Nothing is emitted for a partial
+    /// chunk when the upstream fails.
     let grouped (size: int) (Stream run) : Stream<'R, 'E, 'A list> =
         Stream(fun r ct emit ->
-            let buffer = System.Collections.Generic.List<'A>(size)
-
             task {
+                let buffer = System.Collections.Generic.List<'A>(size)
+                let stopped = ref false
+
                 let! result =
                     run r ct (fun a ->
                         task {
                             buffer.Add(a)
 
                             if buffer.Count >= size then
-                                let chunk = buffer |> Seq.toList
+                                let chunk = List.ofSeq buffer
                                 buffer.Clear()
-                                do! emit chunk
+                                let! wantsMore = emit chunk
+                                if not wantsMore then stopped.Value <- true
+                                return wantsMore
+                            else
+                                return true
                         })
 
                 match result with
-                | Ok () ->
-                    if buffer.Count > 0 then
-                        do! emit (buffer |> Seq.toList)
+                | Ok() ->
+                    if buffer.Count > 0 && not stopped.Value then
+                        let! _ = emit (List.ofSeq buffer)
+                        ()
+
                     return Ok()
                 | Error e -> return Error e
             })
@@ -347,8 +383,12 @@ module Stream =
         Stream(fun r ct emit ->
             run r ct (fun a ->
                 task {
-                    do! emit a
-                    do! Task.Delay(delay, ct)
+                    let! wantsMore = emit a
+
+                    if wantsMore then
+                        do! Task.Delay(delay, ct)
+
+                    return wantsMore
                 }))
 
     // ── Consumers (run the stream) ──────────────────────────────
@@ -358,185 +398,206 @@ module Stream =
             task {
                 let results = System.Collections.Generic.List<'A>()
 
-                let! result = run r ct (fun a -> task { results.Add(a) })
+                let! result =
+                    run r ct (fun a ->
+                        results.Add(a)
+                        more)
 
                 match result with
-                | Ok () -> return Ok(results |> Seq.toList)
+                | Ok() -> return Ok(List.ofSeq results)
                 | Error e -> return Error e
             })
 
     let runForEach (f: 'A -> unit) (Stream run) : Effect<'R, 'E, unit> =
         Effect(fun r ct ->
-            task {
-                return! run r ct (fun a -> task { f a })
-            })
+            run r ct (fun a ->
+                f a
+                more))
 
+    /// Runs f on each item. The first typed error stops the stream and becomes the result.
     let runForEachEffect (f: 'A -> Effect<'R, 'E, unit>) (Stream run) : Effect<'R, 'E, unit> =
         Effect(fun r ct ->
             task {
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                let mutable error = None
+                let error = ref None
 
-                try
-                    let! result =
-                        run r cts.Token (fun a ->
-                            task {
-                                if error.IsNone then
-                                    let (Effect eff) = f a
+                let! result =
+                    run r ct (fun a ->
+                        task {
+                            let (Effect g) = f a
 
-                                    match! eff r cts.Token with
-                                    | Ok () -> ()
-                                    | Error e ->
-                                        error <- Some e
-                                        cts.Cancel()
-                            })
+                            match! g r ct with
+                            | Ok() -> return true
+                            | Error e ->
+                                error.Value <- Some e
+                                return false
+                        })
 
-                    match error with
-                    | Some e -> return Error e
-                    | None -> return result
-                with :? OperationCanceledException when error.IsSome ->
-                    return Error error.Value
+                match error.Value with
+                | Some e -> return Error e
+                | None -> return result
             })
 
     let runFold (seed: 'S) (f: 'S -> 'A -> 'S) (Stream run) : Effect<'R, 'E, 'S> =
         Effect(fun r ct ->
             task {
-                let mutable state = seed
+                let state = ref seed
 
                 let! result =
                     run r ct (fun a ->
-                        task { state <- f state a })
+                        state.Value <- f state.Value a
+                        more)
 
                 match result with
-                | Ok () -> return Ok state
+                | Ok() -> return Ok state.Value
                 | Error e -> return Error e
             })
 
     let runDrain (Stream run) : Effect<'R, 'E, unit> =
-        Effect(fun r ct ->
-            task {
-                return! run r ct (fun _ -> task { () })
-            })
+        Effect(fun r ct -> run r ct (fun _ -> more))
 
     let runCount (Stream run) : Effect<'R, 'E, int> =
         Effect(fun r ct ->
             task {
-                let mutable count = 0
+                let count = ref 0
 
                 let! result =
                     run r ct (fun _ ->
-                        task { count <- count + 1 })
+                        count.Value <- count.Value + 1
+                        more)
 
                 match result with
-                | Ok () -> return Ok count
+                | Ok() -> return Ok count.Value
                 | Error e -> return Error e
             })
 
+    /// The first item, stopping the stream right after it.
     let runHead (Stream run) : Effect<'R, 'E, 'A option> =
         Effect(fun r ct ->
             task {
-                let mutable result: 'A option = None
-                use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                let head = ref None
 
-                try
-                    let! runResult =
-                        run r cts.Token (fun a ->
-                            task {
-                                result <- Some a
-                                cts.Cancel()
-                            })
+                let! result =
+                    run r ct (fun a ->
+                        head.Value <- Some a
+                        stop)
 
-                    match runResult with
-                    | Ok () -> return Ok result
-                    | Error e -> return Error e
-                with :? OperationCanceledException when result.IsSome ->
-                    return Ok result
+                match result with
+                | Ok() -> return Ok head.Value
+                | Error e -> return Error e
             })
 
     let runLast (Stream run) : Effect<'R, 'E, 'A option> =
         Effect(fun r ct ->
             task {
-                let mutable last: 'A option = None
+                let last = ref None
 
                 let! result =
                     run r ct (fun a ->
-                        task { last <- Some a })
+                        last.Value <- Some a
+                        more)
 
                 match result with
-                | Ok () -> return Ok last
+                | Ok() -> return Ok last.Value
                 | Error e -> return Error e
             })
 
     // ── Queue integration ───────────────────────────────────────
 
+    /// The items of the queue, as they arrive. Ends when the consumer stops; runs until
+    /// cancelled otherwise, and then ends with an OperationCanceledException.
     let fromQueue (queue: Queue<'A>) : Stream<'R, 'E, 'A> =
         Stream(fun _ ct emit ->
             task {
-                while not ct.IsCancellationRequested do
-                    try
-                        let! item = queue.Channel.Reader.ReadAsync(ct)
-                        do! emit item
-                    with :? OperationCanceledException ->
-                        ()
+                let reader = queue.Channel.Reader
+                let mutable go = true
+                let mutable steps = 0
+
+                while go do
+                    let! item = reader.ReadAsync(ct)
+                    let! wantsMore = emit item
+                    go <- wantsMore
+                    steps <- steps + 1
+
+                    if steps % YieldEvery = 0 then
+                        do! Task.Yield()
 
                 return (Ok(): Result<unit, 'E>)
             })
 
     let toQueue (queue: Queue<'A>) (Stream run) : Effect<'R, 'E, unit> =
         Effect(fun r ct ->
-            task {
-                return!
-                    run r ct (fun a ->
-                        task {
-                            do! queue.Channel.Writer.WriteAsync(a, ct)
-                        })
-            })
+            run r ct (fun a ->
+                task {
+                    do! queue.Channel.Writer.WriteAsync(a, ct)
+                    return true
+                }))
 
     // ── Merge ───────────────────────────────────────────────────
 
+    /// Runs both streams concurrently and emits their items as they come, one at a time.
+    /// The first typed error or defect stops the other stream; merge returns only once both
+    /// have stopped, so neither keeps emitting afterwards.
     let merge (Stream run1) (Stream run2) : Stream<'R, 'E, 'A> =
         Stream(fun r ct emit ->
             task {
-                use emitLock = new SemaphoreSlim(1, 1)
+                use gate = new SemaphoreSlim(1, 1)
                 use cts = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                let linkedCt = cts.Token
+                let stopped = ref false
 
                 let safeEmit a =
                     task {
-                        do! emitLock.WaitAsync(linkedCt)
+                        do! gate.WaitAsync(cts.Token)
+
                         try
-                            do! emit a
+                            if stopped.Value then
+                                return false
+                            else
+                                let! wantsMore = emit a
+
+                                if not wantsMore then
+                                    // The consumer is done: stop the other stream too.
+                                    stopped.Value <- true
+                                    cts.Cancel()
+
+                                return wantsMore
                         finally
-                            emitLock.Release() |> ignore
+                            gate.Release() |> ignore
                     }
 
-                let t1 = TaskHelper.runAsync (fun () -> run1 r linkedCt safeEmit) linkedCt
-                let t2 = TaskHelper.runAsync (fun () -> run2 r linkedCt safeEmit) linkedCt
+                let start (run: 'R -> CancellationToken -> ('A -> Task<bool>) -> Task<Result<unit, 'E>>) =
+                    Task.Run<Result<unit, 'E>>(fun () -> run r cts.Token safeEmit)
 
-                let waitTask (t: Task<Result<unit, 'E>>) =
-                    task {
-                        try
-                            let! res = t
-                            return Some res
-                        with
-                        | :? OperationCanceledException -> return None
-                        | :? AggregateException -> return None
-                    }
+                let t1 = start run1
+                let t2 = start run2
 
-                let! completed = Task.WhenAny(t1, t2)
-                let! firstResult = completed
+                // When the first one to finish failed, stop the other one.
+                let! first = Task.WhenAny(t1, t2)
 
-                match firstResult with
-                | Error e ->
+                let failed =
+                    not first.IsCompletedSuccessfully
+                    || (match first.Result with
+                        | Error _ -> true
+                        | Ok() -> false)
+
+                if failed then
                     cts.Cancel()
-                    let! _ = waitTask (if completed = t1 then t2 else t1)
-                    return Error e
-                | Ok () ->
-                    let other = if completed = t1 then t2 else t1
-                    let! otherResult = waitTask other
-                    match otherResult with
-                    | Some(Error e) -> return Error e
-                    | _ -> return Ok()
+
+                let second = if first = t1 then t2 else t1
+                let! firstOutcome = attempt (fun () -> first)
+                let! secondOutcome = attempt (fun () -> second)
+
+                ct.ThrowIfCancellationRequested()
+
+                // A stream we cancelled ourselves ends with OperationCanceledException: not a failure.
+                let ours (ex: exn) =
+                    ex :? OperationCanceledException && cts.IsCancellationRequested
+
+                match firstOutcome, secondOutcome with
+                | Choice2Of2 ex, _ when not (ours ex) -> return rethrow ex
+                | Choice1Of2(Error e), _ -> return Error e
+                | _, Choice2Of2 ex when not (ours ex) -> return rethrow ex
+                | _, Choice1Of2(Error e) -> return Error e
+                | _ -> return Ok()
             })
 
     let mergeAll (streams: Stream<'R, 'E, 'A> list) : Stream<'R, 'E, 'A> =

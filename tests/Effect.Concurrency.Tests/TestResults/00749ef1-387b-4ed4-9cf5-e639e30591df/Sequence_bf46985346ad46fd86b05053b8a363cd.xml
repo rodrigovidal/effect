@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<TestSequence>
+  <Test Name="Eff.Tests.StreamSafetyTests.fromList over a large list completes in linear time" DisplayName="Eff.Tests.StreamSafetyTests.fromList over a large list completes in linear time" Source="/Users/rodrigovidalaraujo/desenvolvimento/effect/tests/Effect.Concurrency.Tests/bin/Debug/net10.0/Effect.Concurrency.Tests.dll" Completed="True" />
+  <Test Name="Eff.Tests.StreamSafetyTests.merge stops the other stream when one stream hits a defect" DisplayName="Eff.Tests.StreamSafetyTests.merge stops the other stream when one stream hits a defect" Source="/Users/rodrigovidalaraujo/desenvolvimento/effect/tests/Effect.Concurrency.Tests/bin/Debug/net10.0/Effect.Concurrency.Tests.dll" Completed="False" />
+</TestSequence>

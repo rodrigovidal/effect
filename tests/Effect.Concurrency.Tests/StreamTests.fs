@@ -419,11 +419,14 @@ let ``stream respects cancellation`` () =
         let cts = new CancellationTokenSource()
         cts.CancelAfter(500)
 
-        let! result =
-            infinite
-            |> Stream.tap (fun _ -> emitted <- emitted + 1)
-            |> Stream.runDrain
-            |> Effect.runWithCancellation () cts.Token
+        // Cancellation ends the stream with OperationCanceledException, not a partial Ok.
+        let! _ =
+            Assert.ThrowsAnyAsync<OperationCanceledException>(fun () ->
+                infinite
+                |> Stream.tap (fun _ -> emitted <- emitted + 1)
+                |> Stream.runDrain
+                |> Effect.runWithCancellation () cts.Token
+                :> Task)
 
         // Should have stopped, not run forever
         Assert.True(emitted < 100000000)

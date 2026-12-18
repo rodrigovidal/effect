@@ -300,9 +300,9 @@ let ``merge with delayed streams interleaves correctly`` () =
         let s1: Stream<unit, ClockError, string> =
             Stream(fun _ ct emit ->
                 task {
-                    do! emit "a1"
+                    let! _ = emit "a1"
                     do! Task.Delay(50, ct)
-                    do! emit "a2"
+                    let! _ = emit "a2"
                     return (Ok(): Result<unit, ClockError>)
                 })
 
@@ -310,9 +310,9 @@ let ``merge with delayed streams interleaves correctly`` () =
             Stream(fun _ ct emit ->
                 task {
                     do! Task.Delay(25, ct)
-                    do! emit "b1"
+                    let! _ = emit "b1"
                     do! Task.Delay(50, ct)
-                    do! emit "b2"
+                    let! _ = emit "b2"
                     return (Ok(): Result<unit, ClockError>)
                 })
 

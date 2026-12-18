@@ -13,6 +13,7 @@
     <Compile Include="DeferredTests.fs" />
     <Compile Include="QueueTests.fs" />
     <Compile Include="StreamTests.fs" />
+    <Compile Include="StreamSafetyTests.fs" />
     <Compile Include="TestClockTests.fs" />
   </ItemGroup>
 
