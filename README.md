@@ -299,7 +299,7 @@ let! result = resultTask    // Ok "done"
 
 | Type | Operations |
 |---|---|
-| `Fiber` | `fork`, `forkEffect`, `join`, `interrupt`, `await`, `status` (`Running`, `Completed`, `Failed`, `Interrupted`, `Died`) |
+| `Fiber` | `fork`, `forkEffect` (child: interrupted with its parent), `forkDaemon` (detached), `join`, `interrupt`, `await`, `status` (`Running`, `Completed`, `Failed`, `Interrupted`, `Died`) |
 | `Ref` | `make`, `get`, `set`, `update`, `modify`, `getAndSet`, `updateAndGet` |
 | `Deferred` | `make`, `succeed`, `fail`, `await`, `poll`, `state` |
 | `Queue` | `bounded`, `unbounded`, `put`, `take`, `offer`, `poll`, `size`, `isEmpty`, `isFull` |

@@ -36,10 +36,10 @@ module Fiber =
     let status (fiber: Fiber<'E, 'A>) : FiberStatus<'E, 'A> =
         let t = fiber.Task
 
-        if fiber.CancellationSource.IsCancellationRequested || t.IsCanceled then
+        if not t.IsCompleted then
+            if fiber.CancellationSource.IsCancellationRequested then Interrupted else Running
+        elif t.IsCanceled then
             Interrupted
-        elif not t.IsCompleted then
-            Running
         elif t.IsFaulted then
             let inner = t.Exception.InnerExceptions
 
@@ -75,10 +75,13 @@ module Fiber =
                             OperationCanceledException("Fiber was interrupted"))
             })
 
+    /// Interrupts the fiber and waits for it to stop. Does nothing if it already finished.
     let interrupt (fiber: Fiber<'E, 'A>) : Effect<'R, 'E2, unit> =
         Effect(fun _ _ ->
             task {
-                fiber.CancellationSource.Cancel()
+                if not fiber.Task.IsCompleted then
+                    // The fiber may finish (and release its token source) concurrently.
+                    try fiber.CancellationSource.Cancel() with :? ObjectDisposedException -> ()
 
                 try
                     let! _ = fiber.Task
@@ -111,34 +114,36 @@ module Fiber =
 
 module EffectConcurrency =
 
+    /// Starts f on the thread pool. The fiber's token source is linked to parentCt, so cancelling
+    /// the parent interrupts the fiber; it is released as soon as the fiber finishes.
+    let private start (f: 'R -> CancellationToken -> Task<Result<'A, 'E>>) (r: 'R) (parentCt: CancellationToken) : Fiber<'E, 'A> =
+        let cts = CancellationTokenSource.CreateLinkedTokenSource(parentCt)
+        let fiberTask = TaskHelper.runAsync (fun () -> f r cts.Token) cts.Token
+        // Disposing a linked source unregisters it from the parent token, so a long-lived parent
+        // doesn't accumulate registrations from finished fibers.
+        fiberTask.ContinueWith((fun (_: Task) -> cts.Dispose()), TaskContinuationOptions.ExecuteSynchronously)
+        |> ignore
+
+        { Task = fiberTask
+          CancellationSource = cts }
+
+    /// Forks eff with the given environment. The fiber is a child of the current effect: it is
+    /// interrupted when the current effect is cancelled. Use forkDaemon for a fiber that outlives it.
     let fork (env: 'R) (eff: Effect<'R, 'E, 'A>) : Effect<'R2, 'E2, Fiber<'E, 'A>> =
         let (Effect f) = eff
+        Effect(fun _ ct -> Task.FromResult(Ok(start f env ct)))
 
-        Effect(fun _ _ ->
-            task {
-                let cts = new CancellationTokenSource()
-                let fiberTask = TaskHelper.runAsync (fun () -> f env cts.Token) cts.Token
-
-                return
-                    (Ok
-                        { Task = fiberTask
-                          CancellationSource = cts }
-                     : Result<Fiber<'E, 'A>, 'E2>)
-            })
-
+    /// Forks eff with the current environment, as a child of the current effect: it is interrupted
+    /// when the current effect is cancelled.
     let forkEffect (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E2, Fiber<'E, 'A>> =
-        Effect(fun r _ ->
-            task {
-                let (Effect f) = eff
-                let cts = new CancellationTokenSource()
-                let fiberTask = TaskHelper.runAsync (fun () -> f r cts.Token) cts.Token
+        let (Effect f) = eff
+        Effect(fun r ct -> Task.FromResult(Ok(start f r ct)))
 
-                return
-                    (Ok
-                        { Task = fiberTask
-                          CancellationSource = cts }
-                     : Result<Fiber<'E, 'A>, 'E2>)
-            })
+    /// Forks eff with the current environment as a detached fiber: cancelling the current effect
+    /// does not interrupt it. Only Fiber.interrupt stops it.
+    let forkDaemon (eff: Effect<'R, 'E, 'A>) : Effect<'R, 'E2, Fiber<'E, 'A>> =
+        let (Effect f) = eff
+        Effect(fun r _ -> Task.FromResult(Ok(start f r CancellationToken.None)))
 
     let zipPar (eff1: Effect<'R, 'E, 'A>) (eff2: Effect<'R, 'E, 'B>) : Effect<'R, 'E, 'A * 'B> =
         let (Effect f1) = eff1

@@ -105,9 +105,9 @@ let ``fiber status reflects completion`` () =
 let ``fiber status is Interrupted after interrupt`` () =
     task {
         let longRunning: Effect<unit, FiberError, int> =
-            Effect(fun () _ ->
+            Effect(fun () ct ->
                 task {
-                    do! Task.Delay(5000)
+                    do! Task.Delay(5000, ct)
                     return (Ok 99: Result<int, FiberError>)
                 })
 
@@ -800,4 +800,110 @@ let ``raceFirst returns the first effect to finish, even a failure`` () =
             |> Effect.run ()
 
         Assert.Equal((Error Boom: Result<string, FiberError>), result)
+    }
+
+// ---------------------------------------------------------------------------
+// Structured concurrency: a forked fiber is interrupted with its parent
+// ---------------------------------------------------------------------------
+
+/// Runs forever until cancelled, then records that it was cancelled.
+let private untilCancelled (cancelled: TaskCompletionSource<bool>) : Effect<unit, FiberError, int> =
+    Effect(fun () ct ->
+        task {
+            try
+                do! Task.Delay(Timeout.Infinite, ct)
+                return Ok 0
+            with :? OperationCanceledException ->
+                cancelled.TrySetResult true |> ignore
+                return raise (OperationCanceledException ct)
+        })
+
+let private parentThatForks (forkWith: Effect<unit, FiberError, int> -> Effect<unit, FiberError, Fiber<FiberError, int>>) child =
+    effect {
+        let! _ = forkWith child
+        do! Effect.sleep Timeout.Infinite
+        return 0
+    }
+
+let private cancelParentAndWatchChild forkWith =
+    task {
+        let childCancelled = TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+        use parentCts = new CancellationTokenSource()
+
+        let parent =
+            Effect.runWithCancellation () parentCts.Token (parentThatForks forkWith (untilCancelled childCancelled))
+
+        do! Task.Delay 50
+        parentCts.Cancel()
+        try
+            let! _ = parent
+            ()
+        with :? OperationCanceledException -> ()
+
+        let! winner = Task.WhenAny(childCancelled.Task, Task.Delay 1000)
+        return winner = (childCancelled.Task :> Task)
+    }
+
+[<Fact>]
+let ``forkEffect child is interrupted when the parent is cancelled`` () =
+    task {
+        let! childWasCancelled = cancelParentAndWatchChild EffectConcurrency.forkEffect
+        Assert.True(childWasCancelled, "child kept running after its parent was cancelled")
+    }
+
+[<Fact>]
+let ``fork child is interrupted when the parent is cancelled`` () =
+    task {
+        let! childWasCancelled = cancelParentAndWatchChild (EffectConcurrency.fork ())
+        Assert.True(childWasCancelled, "child kept running after its parent was cancelled")
+    }
+
+[<Fact>]
+let ``forkDaemon child keeps running when the parent is cancelled`` () =
+    task {
+        let! childWasCancelled = cancelParentAndWatchChild EffectConcurrency.forkDaemon
+        Assert.False(childWasCancelled, "daemon fiber was cancelled with its parent")
+    }
+
+[<Fact>]
+let ``interrupt after the fiber completed is a no-op`` () =
+    task {
+        let program =
+            effect {
+                let! fiber = EffectConcurrency.forkEffect (Effect.succeed 7: Effect<unit, FiberError, int>)
+                let! value = Fiber.join fiber
+                do! Fiber.interrupt fiber
+                return value, Fiber.status fiber
+            }
+
+        let! result = Effect.run () program
+
+        match result with
+        | Ok(7, Completed 7) -> ()
+        | other -> failwith $"Expected Ok (7, Completed 7), got {other}"
+    }
+
+[<Fact>]
+let ``a fiber that ignores interruption and finishes reports its result`` () =
+    task {
+        let ignoresToken: Effect<unit, FiberError, int> =
+            Effect(fun () _ ->
+                task {
+                    do! Task.Delay(100)
+                    return (Ok 99: Result<int, FiberError>)
+                })
+
+        let program =
+            effect {
+                let! fiber = EffectConcurrency.fork () ignoresToken
+                do! Effect.sleep 20
+                do! Fiber.interrupt fiber
+                return Fiber.status fiber
+            }
+
+        let! result = Effect.run () program
+
+        match result with
+        | Ok(Completed 99) -> ()
+        | other -> failwith $"Expected Completed 99, got {other}"
     }

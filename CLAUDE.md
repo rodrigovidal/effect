@@ -73,6 +73,7 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 - Schedule runner: `EffectSchedule.retry`, `EffectSchedule.repeat` (separate module to avoid F# partial module conflict)
 - Concurrency: `EffectConcurrency.fork`, `EffectConcurrency.zipPar`, `EffectConcurrency.raceAll` (first success), `EffectConcurrency.raceFirst` (first result)
 - Fiber operations: `Fiber.join`, `Fiber.interrupt`, `Fiber.await`
+- Forked fibers are children: `fork`/`forkEffect` link the fiber's token to the parent's, so cancelling the parent interrupts them. `forkDaemon` is the detached variant.
 - Data structures: `Ref.make`, `Queue.bounded`, `Deferred.await`, `Stream.fromList`
 - Platform: `Http.fromHttpClient`, `FileSystem.live`, `Console.testConsole`
 
