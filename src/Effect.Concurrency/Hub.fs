@@ -81,6 +81,8 @@ module Hub =
 
     /// Sends item to every current subscriber; nobody subscribed means nobody gets it.
     /// Cancelled while waiting for room, some subscribers may have got the item and others not.
+    /// Publishes happen one at a time, so a subscriber that publishes to the same bounded hub
+    /// while its own buffer is full deadlocks: it waits for itself.
     let publish (item: 'A) (hub: Hub<'A>) : Effect<'R, 'E, unit> =
         Effect(fun _ ct ->
             task {

@@ -253,3 +253,34 @@ let ``mapEffectPar has awaited every item in flight when it ends`` () =
         Assert.Equal(Error "boom", failed)
         Assert.Equal(0, Volatile.Read(&running))
     }
+
+[<Fact>]
+let ``zip does not hide a failure of the stream that did not end it`` () =
+    task {
+        // The right stream dies at once; the left one ends without items after waiting for it.
+        let rightDied = TaskCompletionSource<unit>()
+
+        let dies: Stream<unit, string, int> =
+            Stream.fromEffect (Effect.fromTask (fun () -> task {
+                rightDied.SetResult(())
+                return failwith "defect"
+            }))
+
+        let endsAfter: Stream<unit, string, int> =
+            Stream.fromEffect (Effect.fromTask (fun () -> rightDied.Task)) |> Stream.filter (fun _ -> false) |> Stream.map (fun () -> 0)
+
+        let! ex = Assert.ThrowsAsync<Exception>(fun () -> Stream.zip endsAfter dies |> collect :> Task)
+        Assert.Equal("defect", ex.Message)
+
+        // Same with a typed error.
+        let rightFailed = TaskCompletionSource<unit>()
+
+        let fails: Stream<unit, string, int> =
+            Stream.fromEffect (Effect.fromTask (fun () -> task { rightFailed.SetResult(()) }) |> Effect.flatMap (fun () -> Effect.fail "boom"))
+
+        let endsAfterFailure: Stream<unit, string, int> =
+            Stream.fromEffect (Effect.fromTask (fun () -> rightFailed.Task)) |> Stream.filter (fun _ -> false) |> Stream.map (fun () -> 0)
+
+        let! result = Stream.zip endsAfterFailure fails |> collect
+        Assert.Equal(Error "boom", result)
+    }

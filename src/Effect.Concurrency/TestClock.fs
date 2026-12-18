@@ -51,15 +51,22 @@ type TestClock() =
             tcs.TrySetResult(()) |> ignore
 
     /// Sleeps for duration of virtual time. Timeout.InfiniteTimeSpan waits until cancelled.
+    /// Like Task.Delay, a negative duration (other than infinite) or one longer than about 49.7
+    /// days throws ArgumentOutOfRangeException right away, so code behaves the same on the test
+    /// clock and on the real one.
     let sleepFor (duration: TimeSpan) (ct: CancellationToken) : Task =
+        if duration <> Timeout.InfiniteTimeSpan
+           && (duration < TimeSpan.Zero || duration.TotalMilliseconds > float UInt32.MaxValue - 1.0) then
+            raise (ArgumentOutOfRangeException(nameof duration, duration, "The duration must be infinite, or between zero and about 49.7 days."))
+
         task {
             // Like Task.Delay: an already-cancelled sleep is cancelled, even with no time to wait.
             ct.ThrowIfCancellationRequested()
             let tcs = TaskCompletionSource<unit>()
             let forever = duration = Timeout.InfiniteTimeSpan
 
-            // A wake time that is not in the future (Sleep 0, a negative duration) is due now.
-            // A sleep forever is never registered: no Advance can reach it.
+            // A wake time that is not in the future (Sleep 0) is due now. A sleep forever is
+            // never registered: no Advance can reach it.
             let wake =
                 lock lockObj (fun () ->
                     if forever then

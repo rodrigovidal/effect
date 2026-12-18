@@ -387,8 +387,12 @@ module EffectConcurrency =
                     | :? OperationCanceledException -> ()
 
                     // The timer can win because the parent was cancelled: that is cancellation,
-                    // not a timeout.
+                    // not a timeout. A timer that failed (a custom clock) is not a timeout either.
                     ct.ThrowIfCancellationRequested()
+
+                    if delay.IsFaulted || delay.IsCanceled then
+                        do! delay
+
                     return (Ok None: Result<'A option, 'E>)
             })
 

@@ -172,3 +172,43 @@ let ``fromTimeProvider reads the provider`` () =
         let! slept = Effect.sleepTimeSpan (ms 1.0) |> Clock.withClock clock |> Effect.run ()
         Assert.Equal((Ok(): Result<unit, string>), slept)
     }
+
+[<Fact>]
+let ``the test clock rejects the durations Task.Delay rejects`` () =
+    task {
+        let clock = TestClock()
+        let negative: Effect<unit, string, unit> = Effect.sleepTimeSpan (TimeSpan.FromSeconds -1.0) |> Clock.withClock clock
+        let! _ = Assert.ThrowsAsync<ArgumentOutOfRangeException>(fun () -> Effect.run () negative :> Task)
+
+        // timeout fails the same way on both clocks, before its work starts.
+        let mutable started = false
+        let work: Effect<unit, string, unit> = effect { started <- true }
+
+        for clockUsed in [ Clock.live; clock :> IClock ] do
+            let limited = work |> EffectConcurrency.timeout (TimeSpan.FromSeconds -1.0) |> Clock.withClock clockUsed
+            let! _ = Assert.ThrowsAsync<ArgumentOutOfRangeException>(fun () -> Effect.run () limited :> Task)
+            ()
+
+        Assert.False(started)
+    }
+
+[<Fact>]
+let ``timeout reports a clock whose timer fails, instead of timing out`` () =
+    task {
+        let broken =
+            { new IClock with
+                member _.Now = DateTimeOffset.UtcNow
+                member _.Sleep(_, _) = Task.FromException(InvalidOperationException "broken timer") }
+
+        let limited: Effect<unit, string, unit option> =
+            // The work waits without the clock, so only the timer can fail.
+            Effect(fun _ ct -> task {
+                do! Task.Delay(-1, ct)
+                return Ok()
+            })
+            |> EffectConcurrency.timeout (TimeSpan.FromSeconds 1.0)
+            |> Clock.withClock broken
+
+        let! ex = Assert.ThrowsAsync<InvalidOperationException>(fun () -> Effect.run () limited :> Task)
+        Assert.Equal("broken timer", ex.Message)
+    }

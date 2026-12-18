@@ -820,8 +820,10 @@ module Stream =
             })
 
     /// Pairs the items of two streams, run at the same time, and combines each pair with f.
-    /// Ends as soon as either stream ends, with that stream's outcome; the other is cancelled
-    /// and awaited, and its unpaired items are dropped.
+    /// Ends as soon as either stream ends; the other is cancelled and awaited, and its unpaired
+    /// items are dropped. A failure of either stream is never hidden: a defect wins over a typed
+    /// error, and the stream that ended the zip wins between two of a kind. A stream ending
+    /// with the cancellation zip asked for is not a failure.
     let zipWith (f: 'A -> 'B -> 'C) (left: Stream<'R, 'E, 'A>) (right: Stream<'R, 'E, 'B>) : Stream<'R, 'E, 'C> =
         Stream(fun r ct emit ->
             task {
@@ -829,7 +831,7 @@ module Stream =
                 let leftReader, leftProducer = startProducer left r cts.Token 1
                 let rightReader, rightProducer = startProducer right r cts.Token 1
                 // Which stream ended the zip: None when the consumer stopped it.
-                let mutable ended = None
+                let mutable endedLeft = None
 
                 let! consumed =
                     attempt (fun () ->
@@ -840,13 +842,13 @@ module Stream =
                                 let! hasLeft = leftReader.WaitToReadAsync(ct)
 
                                 if not hasLeft then
-                                    ended <- Some leftProducer
+                                    endedLeft <- Some true
                                     go <- false
                                 else
                                     let! hasRight = rightReader.WaitToReadAsync(ct)
 
                                     if not hasRight then
-                                        ended <- Some rightProducer
+                                        endedLeft <- Some false
                                         go <- false
                                     else
                                         let _, a = leftReader.TryRead()
@@ -858,13 +860,30 @@ module Stream =
                         })
 
                 cts.Cancel()
-                let! _ = leftProducer
-                let! _ = rightProducer
+                let! leftOutcome = leftProducer
+                let! rightOutcome = rightProducer
 
-                match consumed, ended with
-                | Choice2Of2 ex, _ -> return rethrow ex
-                | Choice1Of2(), Some producer -> return outcomeOf producer.Result
-                | Choice1Of2(), None -> return Ok()
+                // The outcomes in priority order: the stream that ended the zip first.
+                let outcomes =
+                    match endedLeft with
+                    | Some false -> [ rightOutcome; leftOutcome ]
+                    | _ -> [ leftOutcome; rightOutcome ]
+
+                let isOurCancellation (ex: exn) =
+                    ex :? OperationCanceledException && cts.IsCancellationRequested && not ct.IsCancellationRequested
+
+                let defect =
+                    outcomes |> List.tryPick (function Choice2Of2 ex when not (isOurCancellation ex) -> Some ex | _ -> None)
+
+                let error = outcomes |> List.tryPick (function Choice1Of2(Error e) -> Some e | _ -> None)
+
+                match consumed, defect, error with
+                | Choice2Of2 ex, _, _ -> return rethrow ex
+                | Choice1Of2(), Some ex, _ -> return rethrow ex
+                | Choice1Of2(), None, Some e -> return Error e
+                | Choice1Of2(), None, None ->
+                    ct.ThrowIfCancellationRequested()
+                    return Ok()
             })
 
     /// Pairs the items of two streams; see zipWith.
