@@ -672,6 +672,8 @@ module Stream =
         | _ ->
             Stream(fun r ct emit ->
                 task {
+                    // Already cancelled: start nothing.
+                    ct.ThrowIfCancellationRequested()
                     use gate = new SemaphoreSlim(1, 1)
                     use cts = LinkedSource.Create ct
                     let stopped = ref false
@@ -729,12 +731,15 @@ module Stream =
 
                     let! _ = Task.WhenAll(streams |> List.map runOne)
 
-                    ct.ThrowIfCancellationRequested()
-
+                    // A defect is never hidden, not even by the caller's cancellation.
                     match failure.Value with
                     | ValueSome(Choice2Of2 ex) -> return rethrow ex
-                    | ValueSome(Choice1Of2 result) -> return result
-                    | ValueNone -> return Ok()
+                    | other ->
+                        ct.ThrowIfCancellationRequested()
+
+                        match other with
+                        | ValueSome(Choice1Of2 result) -> return result
+                        | _ -> return Ok()
                 })
 
     /// Runs both streams at the same time; see mergeAll.
@@ -790,6 +795,8 @@ module Stream =
                 if capacity < 1 then
                     raise (ArgumentOutOfRangeException(nameof capacity, capacity, "A buffer needs a capacity of at least 1."))
 
+                ct.ThrowIfCancellationRequested()
+
                 use cts = LinkedSource.Create ct
                 let reader, producer = startProducer stream r cts.Token capacity
                 let mutable stoppedEarly = false
@@ -829,6 +836,9 @@ module Stream =
                 let! outcome = producer
 
                 match consumed, outcome with
+                // Cancelled by the caller while the upstream died: the defect is never hidden.
+                | Choice2Of2(:? OperationCanceledException), Choice2Of2 ex when not (ex :? OperationCanceledException) ->
+                    return rethrow ex
                 | Choice2Of2 ex, _ -> return rethrow ex
                 // After an early stop, the upstream's typed error doesn't matter (as with take),
                 // but a defect is never hidden; the cancellation we asked for is not one.
@@ -839,13 +849,16 @@ module Stream =
 
     /// Pairs the items of two streams, run at the same time, and combines each pair with f.
     /// Ends as soon as either stream ends; the other is cancelled and awaited, and its unpaired
-    /// items are dropped. A failure of either stream is never hidden: a defect wins over a typed
+    /// items are dropped. Items are paired in order, as if read one after the other: a stream
+    /// that ends (or fails) right after an item is seen ending only once that item is paired, so
+    /// if the other stream never produces again, zip waits, as a sequential zip would. A failure of either stream is never hidden: a defect wins over a typed
     /// error, and the stream that ended the zip wins between two of a kind. A stream ending
     /// with the cancellation zip asked for is not a failure. When the consumer stops, a typed
     /// error that comes after that is ignored (as with take), though a defect never is.
     let zipWith (f: 'A -> 'B -> 'C) (left: Stream<'R, 'E, 'A>) (right: Stream<'R, 'E, 'B>) : Stream<'R, 'E, 'C> =
         Stream(fun r ct emit ->
             task {
+                ct.ThrowIfCancellationRequested()
                 use cts = LinkedSource.Create ct
                 let leftReader, leftProducer = startProducer left r cts.Token 1
                 let rightReader, rightProducer = startProducer right r cts.Token 1
@@ -898,11 +911,16 @@ module Stream =
                     ex :? OperationCanceledException && cts.IsCancellationRequested && not ct.IsCancellationRequested
 
                 let defect =
-                    outcomes |> List.tryPick (function Choice2Of2 ex when not (isOurCancellation ex) -> Some ex | _ -> None)
+                    outcomes
+                    |> List.tryPick (function
+                        | Choice2Of2 ex when not (isOurCancellation ex) && not (ex :? OperationCanceledException && ct.IsCancellationRequested) -> Some ex
+                        | _ -> None)
 
                 let error = outcomes |> List.tryPick (function Choice1Of2(Error e) -> Some e | _ -> None)
 
                 match consumed, defect, error with
+                // Cancelled by the caller while a stream died: the defect is never hidden.
+                | Choice2Of2(:? OperationCanceledException), Some ex, _ -> return rethrow ex
                 | Choice2Of2 ex, _, _ -> return rethrow ex
                 | Choice1Of2(), Some ex, _ -> return rethrow ex
                 | Choice1Of2(), None, Some e when endedLeft.IsSome -> return Error e
@@ -926,6 +944,8 @@ module Stream =
             task {
                 if maxParallel < 1 then
                     raise (ArgumentOutOfRangeException(nameof maxParallel, maxParallel, "At least one item must run at a time."))
+
+                ct.ThrowIfCancellationRequested()
 
                 use cts = LinkedSource.Create ct
                 let inFlight = Collections.Generic.Queue<Task<'B voption>>()
@@ -985,12 +1005,16 @@ module Stream =
                             let! upstream =
                                 run r cts.Token (fun a ->
                                     task {
-                                        inFlight.Enqueue(start (f a))
-
-                                        if inFlight.Count < maxParallel then
-                                            return failure.Value.IsNone
+                                        // After a failure, nothing more is started.
+                                        if failure.Value.IsSome then
+                                            return false
                                         else
-                                            return! emitOldest ()
+                                            inFlight.Enqueue(start (f a))
+
+                                            if inFlight.Count < maxParallel then
+                                                return failure.Value.IsNone
+                                            else
+                                                return! emitOldest ()
                                     })
 
                             // The upstream may have ended because the consumer stopped: then the
@@ -1021,7 +1045,8 @@ module Stream =
                 | ValueSome(Choice1Of2 e), _ when not consumerStopped.Value -> return Error e
                 | _, Choice1Of2 upstream ->
                     ct.ThrowIfCancellationRequested()
-                    return upstream
+                    // After the consumer stopped, the upstream's typed error doesn't matter (as with take).
+                    if consumerStopped.Value then return Ok() else return upstream
                 | _, Choice2Of2 ex ->
                     ct.ThrowIfCancellationRequested()
                     // Our cancellation after an item failed: that failure is reported above

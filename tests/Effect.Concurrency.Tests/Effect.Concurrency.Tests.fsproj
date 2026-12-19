@@ -27,6 +27,9 @@
     <Compile Include="StreamRound4Tests.fs" />
     <Compile Include="Round4ClockReviewTests.fs" />
     <Compile Include="Round4ReviewTests.fs" />
+    <Compile Include="StreamRound5Tests.fs" />
+    <Compile Include="Round5ClockReviewTests.fs" />
+    <Compile Include="Round5FiberReviewTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

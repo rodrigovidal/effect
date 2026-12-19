@@ -41,19 +41,23 @@ type TestClock() =
     // woken sleeper all count, and the clock never goes backwards.
     let mutable target = currentTime
 
-    /// Under the lock: moves to the earliest wake time not after target and takes its sleepers;
-    /// or, when none is left, moves to target and returns no sleepers.
-    let nextDue () : ResizeArray<TaskCompletionSource<unit>> =
+    /// Under the lock: moves to the earliest wake time not after target and takes its oldest
+    /// sleeper; or, when none is left, moves to target and returns none. One sleeper at a time,
+    /// so a woken sleeper that moves the clock itself still lets the others due at its own time
+    /// wake first, at that time.
+    let nextDue () : TaskCompletionSource<unit> voption =
         lock lockObj (fun () ->
             if sleepers.Count > 0 && (Seq.head sleepers.Keys) <= target then
                 let wake = Seq.head sleepers.Keys
                 let due = sleepers.[wake]
-                sleepers.Remove(wake) |> ignore
+                let tcs = due.[0]
+                due.RemoveAt 0
+                if due.Count = 0 then sleepers.Remove(wake) |> ignore
                 if wake > currentTime then currentTime <- wake
-                due
+                ValueSome tcs
             else
                 if target > currentTime then currentTime <- target
-                ResizeArray())
+                ValueNone)
 
     /// Wakes the sleepers one wake time after the other, up to target. They are woken after the
     /// lock is released, so a woken sleeper can sleep again (or advance the clock), and that is
@@ -68,13 +72,9 @@ type TestClock() =
             let mutable go = true
 
             while go do
-                let due = nextDue ()
-
-                if due.Count = 0 then
-                    go <- false
-                else
-                    for tcs in due do
-                        tcs.TrySetResult(()) |> ignore
+                match nextDue () with
+                | ValueSome tcs -> tcs.TrySetResult(()) |> ignore
+                | ValueNone -> go <- false
         finally
             SynchronizationContext.SetSynchronizationContext context
 
@@ -159,7 +159,8 @@ type TestClock() =
             if time < currentTime then
                 raise (ArgumentOutOfRangeException(nameof time, time, "The clock cannot go backwards."))
 
-            target <- time)
+            // Never behind an Advance in progress.
+            if time > target then target <- time)
 
         drain ()
 

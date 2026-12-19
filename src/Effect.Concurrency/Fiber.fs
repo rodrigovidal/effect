@@ -21,13 +21,15 @@ type FiberStatus<'E, 'A> =
 /// token. Fibers forked on that token are its children, and they must stay children of the
 /// parent token after the owner ends: disposing a linked source unlinks it from the parent. So
 /// Dispose only marks the owner as done, and the source is disposed (unlinked) once the owner is
-/// done and every fiber forked on its token has ended. A long-lived parent token still sheds the
-/// registration of every combinator and fiber that is over.
+/// done and the sources of every fiber forked on its token have been disposed in turn, which
+/// means their whole subtree has ended. A long-lived parent token still sheds the registration
+/// of every combinator and fiber that is over.
 [<Sealed>]
 type internal LinkedSource private (cts: CancellationTokenSource) =
     static let live = ConcurrentDictionary<CancellationToken, LinkedSource>()
     let token = cts.Token
     let gate = obj ()
+    let over = TaskCompletionSource()
     let mutable children = 0
     let mutable ownerDone = false
     let mutable disposed = false
@@ -37,11 +39,18 @@ type internal LinkedSource private (cts: CancellationTokenSource) =
     member _.IsCancellationRequested = cts.IsCancellationRequested
     member _.Cancel() = cts.Cancel()
 
+    /// Completes once the source is disposed: its owner and all its descendants have ended.
+    member _.Over: Task = over.Task
+
+    /// Under the lock: disposes the source if it is over, and says whether it did.
     member private _.DisposeIfOver() =
         if ownerDone && children = 0 && not disposed then
             disposed <- true
             live.TryRemove(token) |> ignore
             cts.Dispose()
+            true
+        else
+            false
 
     member private this.TryAddChild() =
         lock gate (fun () ->
@@ -52,15 +61,17 @@ type internal LinkedSource private (cts: CancellationTokenSource) =
                 true)
 
     member private this.RemoveChild() =
-        lock gate (fun () ->
+        if lock gate (fun () ->
             children <- children - 1
-            this.DisposeIfOver())
+            this.DisposeIfOver()) then
+            over.TrySetResult() |> ignore
 
     /// The owner is done with the source.
     member this.Dispose() =
-        lock gate (fun () ->
+        if lock gate (fun () ->
             ownerDone <- true
-            this.DisposeIfOver())
+            this.DisposeIfOver()) then
+            over.TrySetResult() |> ignore
 
     interface IDisposable with
         member this.Dispose() = this.Dispose()
@@ -70,20 +81,22 @@ type internal LinkedSource private (cts: CancellationTokenSource) =
         live.[source.Token] <- source
         source
 
-    /// Records child, a fiber started on parent, so the source of parent (if it is one) stays
-    /// linked until child ends.
-    static member TrackChild(parent: CancellationToken, child: Task) =
+    /// Records child, the source of a fiber started on parent, so the source of parent (if it is
+    /// one) stays linked until child is over.
+    static member TrackChild(parent: CancellationToken, child: LinkedSource) =
         match live.TryGetValue(parent) with
         | true, source when source.TryAddChild() ->
-            child.ContinueWith((fun (_: Task) -> source.RemoveChild()), TaskContinuationOptions.ExecuteSynchronously)
+            child.Over.ContinueWith((fun (_: Task) -> source.RemoveChild()), TaskContinuationOptions.ExecuteSynchronously)
             |> ignore
         | _ -> ()
 
 type Fiber<'E, 'A> =
     { Task: Task<Result<'A, 'E>>
       CancellationSource: CancellationTokenSource }
+    /// Does nothing: the fiber's token source is released on its own once the fiber, and the
+    /// fibers it forked, have ended. Disposing it earlier would detach the fiber from its parent.
     interface System.IDisposable with
-        member this.Dispose() = this.CancellationSource.Dispose()
+        member this.Dispose() = ()
 
 module private TaskHelper =
     let runAsync (f: unit -> Task<'T>) (ct: CancellationToken) : Task<'T> =
@@ -158,8 +171,9 @@ module Fiber =
                     let! _ = fiber.Task.WaitAsync(ct)
                     ()
                 with
-                | :? OperationCanceledException when not ct.IsCancellationRequested -> ()
-                | :? AggregateException -> ()
+                // How the fiber ended (interrupted, or with a defect) is not the interrupter's
+                // business; only the cancellation of the wait itself propagates.
+                | ex when not (ex :? OperationCanceledException && ct.IsCancellationRequested) -> ()
 
                 return (Ok(): Result<unit, 'E2>)
             })
@@ -197,7 +211,7 @@ module EffectConcurrency =
         // The fiber stays a child of parentCt's owner even after that owner ends, and its own
         // source is unlinked from parentCt (so a long-lived parent doesn't accumulate
         // registrations) once the fiber and the fibers it forked have ended.
-        LinkedSource.TrackChild(parentCt, fiberTask)
+        LinkedSource.TrackChild(parentCt, source)
         fiberTask.ContinueWith((fun (_: Task) -> source.Dispose()), TaskContinuationOptions.ExecuteSynchronously)
         |> ignore
 

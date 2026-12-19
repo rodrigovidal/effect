@@ -489,7 +489,8 @@ let ``fiber status shows Failed on error`` () =
         let program =
             effect {
                 let! fiber = EffectConcurrency.fork () eff
-                do! Effect.sleep 50
+                // Wait for the fiber to end, however it ends, then read its status.
+                do! Effect.fromTask (fun () -> task { try do! (fiber.Task :> Task) with _ -> () })
                 return Fiber.status fiber
             }
 
@@ -570,7 +571,8 @@ let ``fiber status shows Died with the exception when the fiber hits a defect`` 
         let program =
             effect {
                 let! fiber = EffectConcurrency.fork () faulting
-                do! Effect.sleep 50
+                // Wait for the fiber to end, however it ends, then read its status.
+                do! Effect.fromTask (fun () -> task { try do! (fiber.Task :> Task) with _ -> () })
                 return Fiber.status fiber
             }
 
@@ -590,7 +592,8 @@ let ``fiber status shows Interrupted when the fiber's work is cancelled`` () =
         let program =
             effect {
                 let! fiber = EffectConcurrency.fork () cancelled
-                do! Effect.sleep 50
+                // Wait for the fiber to end, however it ends, then read its status.
+                do! Effect.fromTask (fun () -> task { try do! (fiber.Task :> Task) with _ -> () })
                 return Fiber.status fiber
             }
 
