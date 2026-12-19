@@ -63,12 +63,20 @@ let private matrix () : Prog list =
       yield ZipPar(holder, CatchAll(ZipPar(Leaf { Outcome = Fail; Timing = Delay 2 }, quick), quick))
       yield ZipPar(holder, FlatMap(RaceFirst [ Leaf { Outcome = Succeed; Timing = Delay 2 }; quick ], quick))
 
-      // One permit is held forever. A waiter for both gives up: the one behind it, for the free
-      // permit, must get through, and its failure stops the holder.
+      // One permit is held forever. A waiter for both gives up while another, for one permit,
+      // waits behind it: that one must then get the free permit, and its failure stops the holder.
+      let behind = FlatMap(Leaf { Outcome = Succeed; Timing = Yield }, Guarded(1, Leaf { Outcome = Fail; Timing = Sync }))
+
       yield
           ZipPar(
               Guarded(1, Leaf { Outcome = Hang; Timing = Sync }),
-              FlatMap(Timeout(1, Guarded(2, Leaf { Outcome = Succeed; Timing = Sync })), Guarded(1, Leaf { Outcome = Fail; Timing = Sync }))
+              ZipPar(Timeout(1, Guarded(2, Leaf { Outcome = Succeed; Timing = Sync })), behind)
+          )
+
+      yield
+          ZipPar(
+              Guarded(1, Leaf { Outcome = Hang; Timing = Sync }),
+              ZipPar(Timeout(10, Guarded(2, Leaf { Outcome = Succeed; Timing = Sync })), behind)
           )
 
       for a in leaves do
