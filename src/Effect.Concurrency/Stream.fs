@@ -676,8 +676,9 @@ module Stream =
 
     /// Runs every stream at the same time, emitting their items as they come, one at a time.
     /// The first stream to fail (typed error or defect) cancels the others and ends the merge
-    /// with its failure; when it is a defect, the defects of streams that end after it (a
-    /// cleanup that died, say) come with it, in an AggregateException. When the consumer
+    /// with its failure. A defect is never hidden: the defects of streams that end after it (a
+    /// cleanup that died, say) come with it, in an AggregateException, and win over a typed
+    /// error that came first. When the consumer
     /// stops, all of them are cancelled, and a typed error that comes after that is ignored (as
     /// with take), though a defect never is. Every stream has ended before mergeAll returns.
     /// Items are handed to the consumer one at a time, so a consumer that waits, while handling an
@@ -710,7 +711,15 @@ module Stream =
                                 if Volatile.Read(&stopped.contents) then
                                     return false
                                 else
-                                    let! wantsMore = emit a
+                                    let! wantsMore =
+                                        task {
+                                            try
+                                                return! emit a
+                                            with ex ->
+                                                // The consumer died: no other stream may call it again.
+                                                Volatile.Write(&stopped.contents, true)
+                                                return rethrow ex
+                                        }
 
                                     if not wantsMore then
                                         // The consumer is done: stop every stream.
@@ -755,9 +764,13 @@ module Stream =
 
                     let! _ = Task.WhenAll(streams |> List.map runOne)
 
-                    // A defect is never hidden, not even by the caller's cancellation.
+                    // A defect is never hidden, not even by a typed error that came first or by the
+                    // caller's cancellation.
+                    let later = List.ofSeq laterDefects
+
                     match failure.Value with
-                    | ValueSome(Choice2Of2 ex) -> return rethrowAll ex (List.ofSeq laterDefects)
+                    | ValueSome(Choice2Of2 ex) -> return rethrowAll ex later
+                    | _ when not later.IsEmpty -> return rethrowAll later.Head later.Tail
                     | other ->
                         ct.ThrowIfCancellationRequested()
 
@@ -965,9 +978,9 @@ module Stream =
     /// Like mapEffect, with up to maxParallel items processed at once, on the thread pool.
     /// Results are emitted in the order of the items. The first item to fail (typed error or
     /// defect), whatever its position, cancels the others and ends the stream with its failure;
-    /// a defect of the upstream or the consumer wins over a typed error, and the defects of
-    /// items that end after the first defect (a cleanup that died, say) come with it, in an
-    /// AggregateException. When the consumer stops, the items in flight are cancelled too, and a
+    /// a defect of the upstream, the consumer or another item wins over a typed error, and the
+    /// defects of items that end after the first defect (a cleanup that died, say) come with
+    /// it, in an AggregateException. When the consumer stops, the items in flight are cancelled too, and a
     /// typed error of theirs is ignored (as with take), though a defect never is. Every item started has ended before the stream does.
     let mapEffectPar (maxParallel: int) (f: 'A -> Effect<'R, 'E, 'B>) (Stream run) : Stream<'R, 'E, 'B> =
         Stream(fun r ct emit ->
@@ -988,12 +1001,14 @@ module Stream =
 
                 let fail (why: Choice<'E, exn>) =
                     lock failureLock (fun () ->
-                        if cleaningUp.Value then
+                        if failure.Value.IsNone && not cleaningUp.Value then
+                            failure.Value <- ValueSome why
+                        else
+                            // After the first failure, or once the stream is over: a defect
+                            // is still never hidden.
                             match why with
                             | Choice2Of2 ex -> laterDefects.Add ex
-                            | Choice1Of2 _ -> ()
-                        elif failure.Value.IsNone then
-                            failure.Value <- ValueSome why)
+                            | Choice1Of2 _ -> ())
 
                     cts.Cancel()
 
@@ -1085,6 +1100,8 @@ module Stream =
                     return rethrowAll ex (outcomeEx :: later)
                 | ValueSome(Choice2Of2 ex), _ -> return rethrowAll ex later
                 | _, Choice2Of2 ex when not (isCancellation ex) -> return rethrowAll ex later
+                // A defect wins over a typed error, and is reported even after the consumer stopped.
+                | _ when not later.IsEmpty -> return rethrowAll later.Head later.Tail
                 | ValueSome(Choice1Of2 e), _ when not consumerStopped.Value -> return Error e
                 | _, Choice1Of2 upstream ->
                     ct.ThrowIfCancellationRequested()

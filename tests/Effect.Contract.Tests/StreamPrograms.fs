@@ -1,0 +1,191 @@
+/// Streams built from the library's operators over probes, and the invariants every run must keep.
+///
+/// Unlike Programs.fs, there is no exact model of what a stream emits (zip pairs, merge
+/// interleavings): the checks are the rules every operator documents, whatever it emits.
+/// - A defect is never hidden: every probe that died, and a consumer that died, is in the
+///   defect the run ends with.
+/// - Nothing outlives the stream: no probe is still running once the run has returned.
+/// - A finalizer runs once if anything in its stream started, and never more than once.
+/// - The consumer is never called again once it stopped or died.
+/// - Without a probe that hangs, and without cancellation, the run ends.
+/// - A typed error the run ends with is the error of a probe that failed.
+module Eff.Contract.StreamPrograms
+
+open System
+open System.Threading
+open Eff
+open Eff.Contract.Probes
+
+type SProg =
+    /// Each spec, in order, as one item: a probe whose value is emitted. A failing probe ends the
+    /// stream with its typed error, a dying one with its defect, a hanging one never ends.
+    | Src of Spec list
+    /// Stream.ensuring with a probe as finalizer (it never hangs).
+    | SEnsuring of SProg * finalizer: Spec
+    | SBuffer of capacity: int * SProg
+    | SZip of SProg * SProg
+    | SMerge of SProg list
+    /// Stream.mapEffectPar where the nth item started runs the nth spec (the last one repeats).
+    | SMapPar of maxParallel: int * SProg * items: Spec list
+    | SCatchAll of SProg * handler: SProg
+    | STake of int * SProg
+    | SConcat of SProg * SProg
+
+/// How the run consumes the stream.
+type Consumer =
+    | ReadAll
+    /// Stream.take k at the top.
+    | StopAfter of int
+    /// The consumer throws ProbeDefect 0 on the kth item.
+    | DieAfter of int
+
+/// The id of the consumer's defect.
+[<Literal>]
+let ConsumerId = 0
+
+type private Compiled =
+    { Stream: Stream<unit, string, int>
+      /// May not end until cancelled.
+      MayHang: bool }
+
+let rec private compile (tracker: Tracker) (nextId: int ref) (finalizers: ResizeArray<int * int * int>) (prog: SProg) : Compiled =
+    let fresh () =
+        nextId.Value <- nextId.Value + 1
+        nextId.Value
+
+    match prog with
+    | Src specs ->
+        let probes = specs |> List.map (fun s -> tracker.Probe(fresh (), s)) |> List.toArray
+
+        { Stream = Stream.fromList [ 0 .. probes.Length - 1 ] |> Stream.mapEffect (fun i -> probes.[i])
+          MayHang = specs |> List.exists (fun s -> s.Outcome = Hang) }
+
+    | SEnsuring(p, finSpec) ->
+        let first = nextId.Value + 1
+        let inner = compile tracker nextId finalizers p
+        let last = nextId.Value
+        let finId = fresh ()
+        finalizers.Add((finId, first, last))
+        let finalizer = tracker.Probe(finId, finSpec) |> Effect.map ignore
+        { inner with Stream = inner.Stream |> Stream.ensuring finalizer }
+
+    | SBuffer(capacity, p) ->
+        let inner = compile tracker nextId finalizers p
+        { inner with Stream = inner.Stream |> Stream.buffer capacity }
+
+    | SZip(a, b) ->
+        let ca = compile tracker nextId finalizers a
+        let cb = compile tracker nextId finalizers b
+        { Stream = Stream.zipWith (+) ca.Stream cb.Stream; MayHang = ca.MayHang || cb.MayHang }
+
+    | SMerge ps ->
+        let cs = ps |> List.map (compile tracker nextId finalizers)
+        { Stream = cs |> List.map (fun c -> c.Stream) |> Stream.mergeAll; MayHang = cs |> List.exists (fun c -> c.MayHang) }
+
+    | SMapPar(n, p, items) ->
+        let inner = compile tracker nextId finalizers p
+        let firstId = nextId.Value + 1
+        nextId.Value <- nextId.Value + items.Length
+        let item = tracker.Sequence(firstId, items)
+
+        { Stream = inner.Stream |> Stream.mapEffectPar n (fun _ -> item)
+          MayHang = inner.MayHang || items |> List.exists (fun s -> s.Outcome = Hang) }
+
+    | SCatchAll(p, h) ->
+        let cp = compile tracker nextId finalizers p
+        let ch = compile tracker nextId finalizers h
+        { Stream = cp.Stream |> Stream.catchAll (fun _ -> ch.Stream); MayHang = cp.MayHang || ch.MayHang }
+
+    | STake(k, p) ->
+        let inner = compile tracker nextId finalizers p
+        { inner with Stream = inner.Stream |> Stream.take k }
+
+    | SConcat(a, b) ->
+        let ca = compile tracker nextId finalizers a
+        let cb = compile tracker nextId finalizers b
+        { Stream = Stream.concat ca.Stream cb.Stream; MayHang = ca.MayHang || cb.MayHang }
+
+/// Runs prog with consumer, cancelling it after cancelAfterMs when given, and returns the
+/// invariants it broke, if any.
+let violations (prog: SProg) (consumer: Consumer) (cancelAfterMs: int option) : string list =
+    let tracker = Tracker()
+    let finalizers = ResizeArray<int * int * int>()
+    let compiled = compile tracker (ref ConsumerId) finalizers prog
+    // A stream that may hang is always cancelled (after 15 ms when not asked to).
+    let cancelAt = if cancelAfterMs.IsNone && compiled.MayHang then Some 15 else cancelAfterMs
+
+    let calls = ref 0
+    let mutable callsAfterEnd = 0
+    let stopped = ref false
+
+    let onItem (_: int) =
+        let n = Interlocked.Increment(&calls.contents)
+
+        if Volatile.Read(&stopped.contents) then
+            Interlocked.Increment(&callsAfterEnd) |> ignore
+
+        match consumer with
+        | DieAfter k when n = k ->
+            Volatile.Write(&stopped.contents, true)
+            tracker.RecordDeath ConsumerId
+            raise (ProbeDefect ConsumerId)
+        | _ -> ()
+
+    let stream =
+        match consumer with
+        | StopAfter k -> compiled.Stream |> Stream.take k
+        | _ -> compiled.Stream
+
+    let run = stream |> Stream.runForEach onItem |> Effect.map (fun () -> 0)
+    let observed = (observe cancelAt 5000 run).GetAwaiter().GetResult()
+    let died = tracker.DiedIds
+    let startedIds = tracker.StartedIds
+
+    [ match observed with
+      | DidNotFinish ->
+          if cancelAt.IsSome then
+              yield "did not end within 5 s although it was cancelled"
+          else
+              yield "did not end within 5 s, with no probe that hangs"
+      | ThrewSynchronously ex -> yield $"Effect.run threw synchronously: {ex}"
+      | Foreign ex -> yield $"ended with a foreign exception: {ex}"
+      | _ -> ()
+
+      // A defect is never hidden.
+      match observed with
+      | DidNotFinish
+      | ThrewSynchronously _
+      | Foreign _ -> ()
+      | Defect ids when Set.isSubset died ids -> ()
+      | _ when died.IsEmpty -> ()
+      | other -> yield $"probe(s) {Set.toList died} died, but the run ended with {other}"
+
+      // A typed error comes from a probe that failed.
+      match observed with
+      | TypedError e when not (tracker.FailedIds |> Set.exists (fun id -> errorOf id = e)) ->
+          yield $"ended with typed error {e}, which no probe returned"
+      | _ -> ()
+
+      // The consumer is never called once it stopped or died.
+      match consumer with
+      | StopAfter k when calls.Value > k -> yield $"the consumer was called {calls.Value} times after take {k}"
+      | DieAfter _ when callsAfterEnd > 0 -> yield $"the consumer was called {callsAfterEnd} more time(s) after it died"
+      | _ -> ()
+
+      match observed with
+      | DidNotFinish
+      | ThrewSynchronously _ -> ()
+      | _ ->
+          // Nothing outlives the stream.
+          if tracker.Running <> 0 then
+              yield $"{tracker.Running} probe(s) still running after the run returned"
+
+          // A finalizer runs once if its stream started anything, and never more.
+          for (finId, first, last) in finalizers do
+              let runs = startedIds |> List.filter ((=) finId) |> List.length
+              let innerStarted = startedIds |> List.exists (fun id -> id >= first && id <= last)
+
+              if runs > 1 then
+                  yield $"finalizer {finId} ran {runs} times"
+              elif innerStarted && runs = 0 then
+                  yield $"finalizer {finId} never ran, though its stream started" ]

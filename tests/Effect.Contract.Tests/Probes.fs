@@ -41,28 +41,42 @@ type Tracker() =
     let mutable started = 0
     let mutable ended = 0
     let events = ConcurrentQueue<string>()
+    let startedIds = ConcurrentQueue<int>()
+    let diedIds = ConcurrentQueue<int>()
+    let failedIds = ConcurrentQueue<int>()
 
     member _.Started = Volatile.Read(&started)
     member _.Ended = Volatile.Read(&ended)
     member this.Running = this.Started - this.Ended
     member _.Events = List.ofSeq events
     member _.Record(event: string) = events.Enqueue event
+    /// The ids of the probes that started, once per start.
+    member _.StartedIds = List.ofSeq startedIds
+    /// The ids of the probes that actually died (threw their defect).
+    member _.DiedIds = Set.ofSeq diedIds
+    /// The ids of the probes that actually failed (returned their typed error).
+    member _.FailedIds = Set.ofSeq failedIds
+    /// Records a defect thrown by something other than a probe (a consumer), under id.
+    member _.RecordDeath(id: int) = diedIds.Enqueue id
 
     /// A probe with the given id: succeeds with id, fails with errorOf id, or dies with
     /// ProbeDefect id, after the given timing.
     member this.Probe(id: int, spec: Spec) : Effect<'R, string, int> =
         Effect(fun _ ct ->
             Interlocked.Increment(&started) |> ignore
+            startedIds.Enqueue id
 
             match spec with
             | { Outcome = Die; Timing = Sync } ->
                 Interlocked.Increment(&ended) |> ignore
+                diedIds.Enqueue id
                 raise (ProbeDefect id)
             | { Outcome = Succeed; Timing = Sync } ->
                 Interlocked.Increment(&ended) |> ignore
                 Task.FromResult(Ok id)
             | { Outcome = Fail; Timing = Sync } ->
                 Interlocked.Increment(&ended) |> ignore
+                failedIds.Enqueue id
                 Task.FromResult(Error(errorOf id))
             | _ ->
                 task {
@@ -75,8 +89,12 @@ type Tracker() =
 
                         match spec.Outcome with
                         | Succeed -> return Ok id
-                        | Fail -> return Error(errorOf id)
-                        | Die -> return raise (ProbeDefect id)
+                        | Fail ->
+                            failedIds.Enqueue id
+                            return Error(errorOf id)
+                        | Die ->
+                            diedIds.Enqueue id
+                            return raise (ProbeDefect id)
                         | Hang ->
                             do! Task.Delay(Timeout.Infinite, ct)
                             return Ok id

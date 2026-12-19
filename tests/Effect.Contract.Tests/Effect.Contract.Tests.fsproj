@@ -11,6 +11,8 @@
     <Compile Include="Programs.fs" />
     <Compile Include="EffectContractTests.fs" />
     <Compile Include="LayerContractTests.fs" />
+    <Compile Include="StreamPrograms.fs" />
+    <Compile Include="StreamContractTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
