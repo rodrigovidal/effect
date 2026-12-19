@@ -326,38 +326,47 @@ module EffectConcurrency =
                 if effects.IsEmpty then
                     invalidArg (nameof effects) "raceAll needs at least one effect"
 
-                use cts = LinkedSource.Create ct
+                // One source per racer, so only the losers are cancelled: fibers forked by the
+                // winner stay alive, as children of the caller.
+                let sources = effects |> List.map (fun _ -> LinkedSource.Create ct) |> List.toArray
 
-                let pending =
-                    effects
-                    |> List.map (fun (Effect f) -> TaskHelper.runAsync (fun () -> f r cts.Token) cts.Token)
-                    |> ResizeArray
+                try
+                    let all =
+                        effects
+                        |> List.mapi (fun i (Effect f) -> TaskHelper.runAsync (fun () -> f r sources.[i].Token) sources.[i].Token)
+                        |> List.toArray
 
-                let mutable outcome: Task<Result<'A, 'E>> voption = ValueNone
-                let mutable lastError = ValueNone
+                    let pending = ResizeArray all
+                    let mutable outcome: Task<Result<'A, 'E>> voption = ValueNone
+                    let mutable lastError = ValueNone
 
-                while outcome.IsNone && pending.Count > 0 do
-                    let! finished = Task.WhenAny(pending)
-                    pending.Remove(finished) |> ignore
+                    while outcome.IsNone && pending.Count > 0 do
+                        let! finished = Task.WhenAny(pending)
+                        pending.Remove(finished) |> ignore
 
-                    if not finished.IsCompletedSuccessfully then
-                        // Defect or cancellation: it ends the race.
-                        outcome <- ValueSome finished
-                    else
-                        match finished.Result with
-                        | Ok _ -> outcome <- ValueSome finished
-                        | Error e -> lastError <- ValueSome e
+                        if not finished.IsCompletedSuccessfully then
+                            // Defect or cancellation: it ends the race.
+                            outcome <- ValueSome finished
+                        else
+                            match finished.Result with
+                            | Ok _ -> outcome <- ValueSome finished
+                            | Error e -> lastError <- ValueSome e
 
-                // Cancel the losers and wait for them, so none keeps running after the race.
-                cts.Cancel()
+                    // Cancel the losers and wait for them, so none keeps running after the race.
+                    for i in 0 .. all.Length - 1 do
+                        if pending.Contains all.[i] then
+                            sources.[i].Cancel()
 
-                for t in pending do
-                    try let! _ = t in () with _ -> ()
+                    for t in pending do
+                        try let! _ = t in () with _ -> ()
 
-                match outcome, lastError with
-                | ValueSome winner, _ -> return! winner
-                | ValueNone, ValueSome e -> return Error e
-                | ValueNone, ValueNone -> return invalidOp "raceAll finished without a result"
+                    match outcome, lastError with
+                    | ValueSome winner, _ -> return! winner
+                    | ValueNone, ValueSome e -> return Error e
+                    | ValueNone, ValueNone -> return invalidOp "raceAll finished without a result"
+                finally
+                    for source in sources do
+                        source.Dispose()
             })
 
     /// Runs f on every item with at most maxParallel effects running at once, on the thread

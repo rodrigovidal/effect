@@ -64,7 +64,9 @@ module Http =
                         let! response = client.SendAsync(req, ct)
                         return checkStatus response
                     with
-                    | :? TaskCanceledException when not ct.IsCancellationRequested ->
+                    // Only the client's own Timeout: .NET reports it with an inner TimeoutException.
+                    // Other cancellations (CancelPendingRequests, a handler's) are not timeouts.
+                    | :? TaskCanceledException as ex when not ct.IsCancellationRequested && (ex.InnerException :? TimeoutException) ->
                         return Error(HttpError.Timeout(describe client req.RequestUri))
                     | :? HttpRequestException as ex -> return Error(fromRequestException ex)
                 finally

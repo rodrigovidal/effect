@@ -18,6 +18,7 @@
     <Compile Include="ResourceTests.fs" />
     <Compile Include="ReviewRegressionTests.fs" />
     <Compile Include="Round3RegressionTests.fs" />
+    <Compile Include="Round6ReviewTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

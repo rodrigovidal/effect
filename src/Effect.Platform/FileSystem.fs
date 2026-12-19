@@ -108,7 +108,12 @@ module FileSystem =
                     if Directory.Exists(path) then
                         raise (IOException($"'{path}' is a directory, not a file"))
 
-                    File.Delete(path))
+                    // File.Delete ignores a missing file, but throws when its directory is
+                    // missing too; either way there is nothing to delete.
+                    try
+                        File.Delete(path)
+                    with :? DirectoryNotFoundException ->
+                        ())
 
             member _.Copy(source, dest) = ioTwoPaths false source dest (fun () -> File.Copy(source, dest, true))
             member _.Move(source, dest) = ioTwoPaths true source dest (fun () -> File.Move(source, dest, true))

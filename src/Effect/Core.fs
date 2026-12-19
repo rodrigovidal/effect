@@ -49,19 +49,32 @@ module internal Runtime =
         else
             Task.Run<Result<'A, 'E>>(fun () -> f r ct)
 
-    /// invoke, without the caller's SynchronizationContext: the entry point of Effect.run.
+    /// invoke, without the caller's SynchronizationContext or TaskScheduler: the entry point of
+    /// Effect.run. Under a custom TaskScheduler (an exclusive scheduler, a UI one), the effect
+    /// is started on the thread pool, since its awaits would otherwise queue every continuation
+    /// back to that scheduler.
     let start (f: 'R -> CancellationToken -> Task<Result<'A, 'E>>) (r: 'R) (ct: CancellationToken) : Task<Result<'A, 'E>> =
-        let context = SynchronizationContext.Current
-
-        if isNull context then
-            invoke f r ct
+        if not (obj.ReferenceEquals(TaskScheduler.Current, TaskScheduler.Default)) then
+            Task.Factory
+                .StartNew(
+                    (fun () -> invoke f r ct),
+                    CancellationToken.None,
+                    TaskCreationOptions.DenyChildAttach,
+                    TaskScheduler.Default
+                )
+                .Unwrap()
         else
-            SynchronizationContext.SetSynchronizationContext null
+            let context = SynchronizationContext.Current
 
-            try
+            if isNull context then
                 invoke f r ct
-            finally
-                SynchronizationContext.SetSynchronizationContext context
+            else
+                SynchronizationContext.SetSynchronizationContext null
+
+                try
+                    invoke f r ct
+                finally
+                    SynchronizationContext.SetSynchronizationContext context
 
     /// Builds the effect with f, then runs it, with the same guarantees as invoke.
     let invokeDelayed (f: unit -> Effect<'R, 'E, 'A>) (r: 'R) (ct: CancellationToken) : Task<Result<'A, 'E>> =
@@ -301,7 +314,7 @@ module Effect =
     let isCancelled<'R, 'E> : Effect<'R, 'E, bool> =
         Effect(fun _ ct -> Task.FromResult(Ok ct.IsCancellationRequested: Result<bool, 'E>))
 
-    /// Runs the effect. It starts without the caller's SynchronizationContext, so its own
+    /// Runs the effect. It starts without the caller's SynchronizationContext or TaskScheduler, so its own
     /// continuations run on the thread pool (as with ConfigureAwait(false)) and never need the
     /// caller's thread; awaiting the returned Task still resumes the caller on its context.
     let run (env: 'R) (Effect f) : Task<Result<'A, 'E>> =

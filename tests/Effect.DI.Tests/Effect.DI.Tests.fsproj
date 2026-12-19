@@ -10,6 +10,7 @@
     <Compile Include="LayerTests.fs" />
     <Compile Include="ReviewRegressionTests.fs" />
     <Compile Include="Round3RegressionTests.fs" />
+    <Compile Include="Round6LayerReviewTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

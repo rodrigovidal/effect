@@ -46,14 +46,17 @@ module Console =
 
                                     pendingRead)
 
-                            // Cancellation propagates here, leaving the read pending for the next caller.
+                            // Cancellation propagates here, leaving the read pending for the next
+                            // caller. A read that failed is cleared below like one that succeeded,
+                            // so the next ReadLine reads again instead of seeing the same failure.
                             let! outcome =
                                 task {
                                     try
                                         let! text = read.WaitAsync(ct)
-                                        return Ok text
-                                    with :? IO.IOException as ex ->
-                                        return Error ex
+                                        return Choice1Of2(Ok text)
+                                    with
+                                    | :? IO.IOException as ex -> return Choice1Of2(Error ex)
+                                    | ex when read.IsFaulted -> return Choice2Of2 ex
                                 }
 
                             // Whoever clears the pending read owns its line; a concurrent reader
@@ -70,8 +73,11 @@ module Console =
                                 line <- ValueSome outcome
 
                         match line.Value with
-                        | Ok text -> return Ok(Option.ofObj text)
-                        | Error ex -> return Error(ReadError ex.Message)
+                        | Choice1Of2(Ok text) -> return Ok(Option.ofObj text)
+                        | Choice1Of2(Error ex) -> return Error(ReadError ex.Message)
+                        | Choice2Of2 ex ->
+                            Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
+                            return Unchecked.defaultof<_>
                     })
 
             member _.WriteLine(text) = consoleWrite (fun () -> System.Console.WriteLine(text))

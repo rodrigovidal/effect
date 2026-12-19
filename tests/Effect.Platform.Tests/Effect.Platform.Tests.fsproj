@@ -14,6 +14,8 @@
     <Compile Include="ReviewRegressionTests.fs" />
     <Compile Include="Round3RegressionTests.fs" />
     <Compile Include="LiveConsoleTests.fs" />
+    <Compile Include="Round6PlatformReviewTests.fs" />
+    <Compile Include="Round6LiveConsoleTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -167,6 +167,11 @@ type TestClock() =
     member _.PendingSleepCount =
         lock lockObj (fun () -> sleepers.Values |> Seq.sumBy (fun list -> list.Count))
 
+    /// Waits (polling, up to timeout ms, 1000 by default) until at least count sleeps are
+    /// pending; false if they never are. A sleep is pending as soon as it is registered, a moment
+    /// before the code that started it is actually waiting on it: if Advance woke it in that
+    /// moment, that code would resume on its own thread rather than inside Advance. So once the
+    /// count is reached, this waits a few more milliseconds for that code to settle.
     member this.WaitForSleepers(count: int, ?timeout: int) : Task<bool> =
         let timeoutMs = defaultArg timeout 1000
 
@@ -175,6 +180,9 @@ type TestClock() =
 
             while this.PendingSleepCount < count && sw.ElapsedMilliseconds < int64 timeoutMs do
                 do! Task.Delay(1)
+
+            if this.PendingSleepCount >= count then
+                do! Task.Delay(5)
 
             return this.PendingSleepCount >= count
         }

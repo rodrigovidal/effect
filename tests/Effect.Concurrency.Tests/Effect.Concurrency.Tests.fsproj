@@ -30,6 +30,8 @@
     <Compile Include="StreamRound5Tests.fs" />
     <Compile Include="Round5ClockReviewTests.fs" />
     <Compile Include="Round5FiberReviewTests.fs" />
+    <Compile Include="StreamRound6Tests.fs" />
+    <Compile Include="Round6ReviewTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

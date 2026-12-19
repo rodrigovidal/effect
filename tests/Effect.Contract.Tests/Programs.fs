@@ -385,9 +385,34 @@ let rec compile (tracker: Tracker) (nextId: int ref) (prog: Prog) : Effect<unit,
             | MapEffectPar(maxParallel, ps) when maxParallel < ps.Length -> someHang
             | _ -> someHang && noneMustFail
 
+        // mergeAll and mapEffectPar never hide a defect: when the first failure is a defect, the
+        // defects of the other members that end after it (dying on their own, or in their
+        // cleanup once cancelled) are reported with it, as one defect of all their probes.
+        let combinedDefects =
+            match prog with
+            | MergeAll _
+            | MapEffectPar _ ->
+                let defectsOf (m: Model) =
+                    (m.Outcomes + m.OnCancel) |> Seq.choose (function D ids -> Some ids | _ -> None) |> List.ofSeq
+
+                // Every way to pick one defect from each of at least two members.
+                let rec picks (ms: Model list) : Set<int> list list =
+                    match ms with
+                    | [] -> [ [] ]
+                    | m :: rest ->
+                        let later = picks rest
+                        later @ [ for d in defectsOf m do for p in later -> d :: p ]
+
+                picks models
+                |> List.filter (fun p -> p.Length >= 2)
+                |> List.map (fun p -> D(Set.unionMany p))
+                |> Set.ofList
+            | _ -> Set.empty
+
         let outcomes =
             (if allValues |> List.forall (fun vs -> not vs.IsEmpty) then sums allValues |> List.map V |> Set.ofList else Set.empty)
             + (models |> List.map (fun m -> failures m.Outcomes) |> Set.unionMany)
+            + combinedDefects
             + (if mayHang then Set.singleton H else Set.empty)
 
         let eff =

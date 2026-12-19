@@ -42,6 +42,17 @@ module internal StreamRuntime =
         ExceptionDispatchInfo.Capture(ex).Throw()
         Unchecked.defaultof<'T>
 
+    /// Rethrows primary, or, when others failed too (a cleanup that died while being cancelled
+    /// because of primary, say), an AggregateException of all of them, as Effect.ensuring does:
+    /// a defect is never hidden.
+    let rethrowAll (primary: exn) (others: exn list) : 'T =
+        match others with
+        | [] -> rethrow primary
+        | _ -> raise (AggregateException(primary :: others))
+
+    /// A defect: any exception but a plain cancellation.
+    let isDefect (ex: exn) = not (ex :? OperationCanceledException)
+
 module Stream =
 
     open StreamRuntime
@@ -273,6 +284,7 @@ module Stream =
     let scan (seed: 'S) (f: 'S -> 'A -> 'S) (Stream run) : Stream<'R, 'E, 'S> =
         Stream(fun r ct emit ->
             task {
+                ct.ThrowIfCancellationRequested()
                 let state = ref seed
                 let! wantsMore = emit seed
 
@@ -449,6 +461,9 @@ module Stream =
     let grouped (size: int) (Stream run) : Stream<'R, 'E, 'A list> =
         Stream(fun r ct emit ->
             task {
+                if size < 1 then
+                    raise (ArgumentOutOfRangeException(nameof size, size, "A group needs a size of at least 1."))
+
                 let buffer = System.Collections.Generic.List<'A>(size)
                 let stopped = ref false
 
@@ -660,7 +675,9 @@ module Stream =
     // ── Merge ───────────────────────────────────────────────────
 
     /// Runs every stream at the same time, emitting their items as they come, one at a time.
-    /// The first stream to fail (typed error or defect) cancels the others; when the consumer
+    /// The first stream to fail (typed error or defect) cancels the others and ends the merge
+    /// with its failure; when it is a defect, the defects of streams that end after it (a
+    /// cleanup that died, say) come with it, in an AggregateException. When the consumer
     /// stops, all of them are cancelled, and a typed error that comes after that is ignored (as
     /// with take), though a defect never is. Every stream has ended before mergeAll returns.
     /// Items are handed to the consumer one at a time, so a consumer that waits, while handling an
@@ -681,6 +698,9 @@ module Stream =
                     let consumerStopped = ref false
                     let failureLock = obj ()
                     let failure: Choice<Result<unit, 'E>, exn> voption ref = ref ValueNone
+                    // Defects of streams after the first failure: cleanups that died while
+                    // being cancelled because of it, say. Never hidden.
+                    let laterDefects = ResizeArray<exn>()
 
                     let safeEmit a =
                         task {
@@ -727,13 +747,17 @@ module Stream =
                                 if first then
                                     Volatile.Write(&stopped.contents, true)
                                     cts.Cancel()
+                                else
+                                    match outcome with
+                                    | Choice2Of2 ex -> lock failureLock (fun () -> laterDefects.Add ex)
+                                    | _ -> ()
                         }
 
                     let! _ = Task.WhenAll(streams |> List.map runOne)
 
                     // A defect is never hidden, not even by the caller's cancellation.
                     match failure.Value with
-                    | ValueSome(Choice2Of2 ex) -> return rethrow ex
+                    | ValueSome(Choice2Of2 ex) -> return rethrowAll ex (List.ofSeq laterDefects)
                     | other ->
                         ct.ThrowIfCancellationRequested()
 
@@ -836,9 +860,10 @@ module Stream =
                 let! outcome = producer
 
                 match consumed, outcome with
-                // Cancelled by the caller while the upstream died: the defect is never hidden.
-                | Choice2Of2(:? OperationCanceledException), Choice2Of2 ex when not (ex :? OperationCanceledException) ->
-                    return rethrow ex
+                // The consumer died, or the caller cancelled, while the upstream died too (its
+                // cleanup, say): that defect is never hidden.
+                | Choice2Of2 ex, Choice2Of2 upstreamEx when isDefect upstreamEx ->
+                    if isDefect ex then return rethrowAll ex [ upstreamEx ] else return rethrow upstreamEx
                 | Choice2Of2 ex, _ -> return rethrow ex
                 // After an early stop, the upstream's typed error doesn't matter (as with take),
                 // but a defect is never hidden; the cancellation we asked for is not one.
@@ -910,19 +935,23 @@ module Stream =
                 let isOurCancellation (ex: exn) =
                     ex :? OperationCanceledException && cts.IsCancellationRequested && not ct.IsCancellationRequested
 
-                let defect =
+                let defects =
                     outcomes
-                    |> List.tryPick (function
+                    |> List.choose (function
                         | Choice2Of2 ex when not (isOurCancellation ex) && not (ex :? OperationCanceledException && ct.IsCancellationRequested) -> Some ex
                         | _ -> None)
+
+                let defect = List.tryHead defects
 
                 let error = outcomes |> List.tryPick (function Choice1Of2(Error e) -> Some e | _ -> None)
 
                 match consumed, defect, error with
-                // Cancelled by the caller while a stream died: the defect is never hidden.
-                | Choice2Of2(:? OperationCanceledException), Some ex, _ -> return rethrow ex
+                // The consumer died, or the caller cancelled, while a stream died too: no
+                // defect is hidden.
+                | Choice2Of2 ex, Some _, _ ->
+                    if isDefect ex then return rethrowAll ex defects else return rethrowAll defects.Head defects.Tail
                 | Choice2Of2 ex, _, _ -> return rethrow ex
-                | Choice1Of2(), Some ex, _ -> return rethrow ex
+                | Choice1Of2(), Some _, _ -> return rethrowAll defects.Head defects.Tail
                 | Choice1Of2(), None, Some e when endedLeft.IsSome -> return Error e
                 | Choice1Of2(), None, _ ->
                     ct.ThrowIfCancellationRequested()
@@ -936,9 +965,10 @@ module Stream =
     /// Like mapEffect, with up to maxParallel items processed at once, on the thread pool.
     /// Results are emitted in the order of the items. The first item to fail (typed error or
     /// defect), whatever its position, cancels the others and ends the stream with its failure;
-    /// a defect of the upstream or the consumer wins over a typed error. When the consumer stops,
-    /// the items in flight are cancelled too, and a typed error of theirs is ignored (as with
-    /// take), though a defect never is. Every item started has ended before the stream does.
+    /// a defect of the upstream or the consumer wins over a typed error, and the defects of
+    /// items that end after the first defect (a cleanup that died, say) come with it, in an
+    /// AggregateException. When the consumer stops, the items in flight are cancelled too, and a
+    /// typed error of theirs is ignored (as with take), though a defect never is. Every item started has ended before the stream does.
     let mapEffectPar (maxParallel: int) (f: 'A -> Effect<'R, 'E, 'B>) (Stream run) : Stream<'R, 'E, 'B> =
         Stream(fun r ct emit ->
             task {
@@ -951,10 +981,18 @@ module Stream =
                 let inFlight = Collections.Generic.Queue<Task<'B voption>>()
                 let failureLock = obj ()
                 let failure: Choice<'E, exn> voption ref = ref ValueNone
+                // Set once the stream is over and the items left are being cancelled: a defect
+                // then (a cleanup that died) is a consequence, reported with the cause.
+                let cleaningUp = ref false
+                let laterDefects = ResizeArray<exn>()
 
                 let fail (why: Choice<'E, exn>) =
                     lock failureLock (fun () ->
-                        if failure.Value.IsNone then
+                        if cleaningUp.Value then
+                            match why with
+                            | Choice2Of2 ex -> laterDefects.Add ex
+                            | Choice1Of2 _ -> ()
+                        elif failure.Value.IsNone then
                             failure.Value <- ValueSome why)
 
                     cts.Cancel()
@@ -1029,6 +1067,7 @@ module Stream =
                         })
 
                 // Whatever happened, nothing may outlive the stream. start never throws.
+                lock failureLock (fun () -> cleaningUp.Value <- true)
                 cts.Cancel()
 
                 for t in inFlight do
@@ -1039,9 +1078,13 @@ module Stream =
                 let isCancellation (ex: exn) =
                     ex :? OperationCanceledException && cts.IsCancellationRequested
 
+                let later = List.ofSeq laterDefects
+
                 match failure.Value, outcome with
-                | ValueSome(Choice2Of2 ex), _ -> return rethrow ex
-                | _, Choice2Of2 ex when not (isCancellation ex) -> return rethrow ex
+                | ValueSome(Choice2Of2 ex), Choice2Of2 outcomeEx when not (isCancellation outcomeEx) ->
+                    return rethrowAll ex (outcomeEx :: later)
+                | ValueSome(Choice2Of2 ex), _ -> return rethrowAll ex later
+                | _, Choice2Of2 ex when not (isCancellation ex) -> return rethrowAll ex later
                 | ValueSome(Choice1Of2 e), _ when not consumerStopped.Value -> return Error e
                 | _, Choice1Of2 upstream ->
                     ct.ThrowIfCancellationRequested()

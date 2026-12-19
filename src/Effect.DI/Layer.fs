@@ -254,30 +254,36 @@ module Layer =
                 | Error e -> return Error e
             } }
 
+    /// Builds the layer. Like Effect.run, the build runs without the caller's
+    /// SynchronizationContext or TaskScheduler.
     let build (layer: Layer<unit, 'E, 'ROut>) : Task<Result<'ROut * (unit -> Task<unit>), 'E>> =
-        inNewBuild (fun () -> buildShared layer () CancellationToken.None)
+        Effect(fun () ct -> inNewBuild (fun () -> buildShared layer () ct)) |> Effect.run ()
 
+    /// build, with a token that cancels the build.
     let buildWithCancellation
         (layer: Layer<unit, 'E, 'ROut>)
         (ct: CancellationToken)
         : Task<Result<'ROut * (unit -> Task<unit>), 'E>> =
-        inNewBuild (fun () -> buildShared layer () ct)
+        Effect(fun () ct -> inNewBuild (fun () -> buildShared layer () ct)) |> Effect.runWithCancellation () ct
 
     /// Builds the layer, runs eff with it, and always releases it, with the rules of
     /// Effect.ensuring: the release runs after a success, a typed error, a defect or
-    /// cancellation, and the original exception propagates unwrapped.
+    /// cancellation, and the original exception propagates unwrapped. Like Effect.run, it all
+    /// runs without the caller's SynchronizationContext or TaskScheduler.
     let buildAndRunWithCancellation
         (layer: Layer<unit, 'E, 'R>)
         (ct: CancellationToken)
         (eff: Effect<'R, 'E, 'A>)
         : Task<Result<'A, 'E>> =
-        task {
-            match! buildWithCancellation layer ct with
-            | Ok(env, release) ->
-                let program = eff |> Effect.provide env |> Effect.ensuring (Effect.fromTask release)
-                return! Effect.runWithCancellation () ct program
-            | Error e -> return Error e
-        }
+        Effect(fun () ct ->
+            task {
+                match! inNewBuild (fun () -> buildShared layer () ct) with
+                | Ok(env, release) ->
+                    let (Effect program) = eff |> Effect.provide env |> Effect.ensuring (Effect.fromTask release)
+                    return! program () ct
+                | Error e -> return Error e
+            })
+        |> Effect.runWithCancellation () ct
 
     let buildAndRun (layer: Layer<unit, 'E, 'R>) (eff: Effect<'R, 'E, 'A>) : Task<Result<'A, 'E>> =
         buildAndRunWithCancellation layer CancellationToken.None eff
