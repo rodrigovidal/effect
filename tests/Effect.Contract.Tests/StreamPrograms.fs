@@ -34,7 +34,7 @@ type SProg =
 /// How the run consumes the stream.
 type Consumer =
     | ReadAll
-    /// Stream.take k at the top.
+    /// The consumer answers "no more" (false) on the kth item.
     | StopAfter of int
     /// The consumer throws ProbeDefect 0 on the kth item.
     | DieAfter of int
@@ -105,20 +105,20 @@ let rec private compile (tracker: Tracker) (nextId: int ref) (finalizers: Resize
         let cb = compile tracker nextId finalizers b
         { Stream = Stream.concat ca.Stream cb.Stream; MayHang = ca.MayHang || cb.MayHang }
 
-/// Runs prog with consumer, cancelling it after cancelAfterMs when given, and returns the
-/// invariants it broke, if any.
-let violations (prog: SProg) (consumer: Consumer) (cancelAfterMs: int option) : string list =
+let private check (autoCancel: bool) (prog: SProg) (consumer: Consumer) (cancelAfterMs: int option) : string list =
     let tracker = Tracker()
     let finalizers = ResizeArray<int * int * int>()
     let compiled = compile tracker (ref ConsumerId) finalizers prog
-    // A stream that may hang is always cancelled (after 15 ms when not asked to).
-    let cancelAt = if cancelAfterMs.IsNone && compiled.MayHang then Some 15 else cancelAfterMs
+    // A stream that may hang is cancelled (after 15 ms when not asked to), unless the check is
+    // that it ends on its own.
+    let cancelAt = if autoCancel && cancelAfterMs.IsNone && compiled.MayHang then Some 15 else cancelAfterMs
 
     let calls = ref 0
     let mutable callsAfterEnd = 0
     let stopped = ref false
 
-    let onItem (_: int) =
+    // The consumer, called directly by the stream: false is "no more", as from take.
+    let onItem (_: int) : Threading.Tasks.Task<bool> =
         let n = Interlocked.Increment(&calls.contents)
 
         if Volatile.Read(&stopped.contents) then
@@ -129,14 +129,19 @@ let violations (prog: SProg) (consumer: Consumer) (cancelAfterMs: int option) : 
             Volatile.Write(&stopped.contents, true)
             tracker.RecordDeath ConsumerId
             raise (ProbeDefect ConsumerId)
-        | _ -> ()
+        | StopAfter k when n >= k ->
+            Volatile.Write(&stopped.contents, true)
+            Threading.Tasks.Task.FromResult false
+        | _ -> Threading.Tasks.Task.FromResult true
 
-    let stream =
-        match consumer with
-        | StopAfter k -> compiled.Stream |> Stream.take k
-        | _ -> compiled.Stream
-
-    let run = stream |> Stream.runForEach onItem |> Effect.map (fun () -> 0)
+    let (Stream runStream) = compiled.Stream
+    let run: Effect<unit, string, int> =
+        Effect(fun r ct ->
+            task {
+                match! runStream r ct onItem with
+                | Ok() -> return Ok 0
+                | Error e -> return Error e
+            })
     let observed = (observe cancelAt 5000 run).GetAwaiter().GetResult()
     let died = tracker.DiedIds
     let startedIds = tracker.StartedIds
@@ -145,6 +150,8 @@ let violations (prog: SProg) (consumer: Consumer) (cancelAfterMs: int option) : 
       | DidNotFinish ->
           if cancelAt.IsSome then
               yield "did not end within 5 s although it was cancelled"
+          elif compiled.MayHang then
+              yield "did not end within 5 s: a failure did not stop the streams that hang"
           else
               yield "did not end within 5 s, with no probe that hangs"
       | ThrewSynchronously ex -> yield $"Effect.run threw synchronously: {ex}"
@@ -167,10 +174,9 @@ let violations (prog: SProg) (consumer: Consumer) (cancelAfterMs: int option) : 
       | _ -> ()
 
       // The consumer is never called once it stopped or died.
-      match consumer with
-      | StopAfter k when calls.Value > k -> yield $"the consumer was called {calls.Value} times after take {k}"
-      | DieAfter _ when callsAfterEnd > 0 -> yield $"the consumer was called {callsAfterEnd} more time(s) after it died"
-      | _ -> ()
+      if callsAfterEnd > 0 then
+          let how = match consumer with DieAfter _ -> "died" | _ -> "stopped"
+          yield $"the consumer was called {callsAfterEnd} more time(s) after it {how}"
 
       match observed with
       | DidNotFinish
@@ -189,3 +195,13 @@ let violations (prog: SProg) (consumer: Consumer) (cancelAfterMs: int option) : 
                   yield $"finalizer {finId} ran {runs} times"
               elif innerStarted && runs = 0 then
                   yield $"finalizer {finId} never ran, though its stream started" ]
+
+/// Runs prog with consumer, cancelling it after cancelAfterMs when given (and after 15 ms when it
+/// may hang), and returns the invariants it broke, if any.
+let violations (prog: SProg) (consumer: Consumer) (cancelAfterMs: int option) : string list =
+    check true prog consumer cancelAfterMs
+
+/// Runs prog, which must end on its own although some of it hangs (a failure elsewhere stops
+/// it), without cancelling it, and returns the invariants it broke, if any.
+let violationsWithoutCancel (prog: SProg) (consumer: Consumer) : string list =
+    check false prog consumer None

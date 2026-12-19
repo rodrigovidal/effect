@@ -34,6 +34,8 @@ let private matrix () : SProg list =
               yield SZip(a, b)
               yield SMerge [ a; b ]
               yield SCatchAll(a, b)
+              // A typed error that comes after the consumer stopped (from a finalizer).
+              yield SCatchAll(SEnsuring(a, spec Fail Sync), b)
               yield SConcat(a, b)
               yield SZip(SEnsuring(a, spec Die Sync), b)
               yield SMerge [ SEnsuring(a, spec Die Sync); b ] ]
@@ -55,6 +57,28 @@ let ``every stream operator keeps the contract with every consumer`` () =
                  for c in consumers do
                      yield p, c, None
                      yield p, c, Some 0 ]
+
+/// A failure on one side stops a side that would hang forever, so the run ends on its own.
+[<Fact>]
+let ``a failure stops the streams that hang`` () =
+    let hangs = Src [ spec Succeed Sync; spec Hang Sync ]
+
+    let failures =
+        [ for o in [ Fail; Die ] do
+              for t in [ Sync; Delay 2 ] do
+                  let failing = Src [ spec Succeed Sync; spec o t ]
+
+                  yield SZip(failing, hangs)
+                  yield SZip(hangs, failing)
+                  yield SMerge [ failing; hangs ]
+                  yield SMerge [ hangs; failing ]
+                  yield SMapPar(2, Src [ spec Succeed Sync; spec Succeed Sync ], [ spec Hang Sync; spec o t ])
+                  yield SBuffer(1, SMerge [ hangs; failing ]) ]
+        |> List.collect (fun prog ->
+            violationsWithoutCancel prog ReadAll |> List.map (fun v -> $"{prog}\n    {v}"))
+
+    if not failures.IsEmpty then
+        failwith ($"{failures.Length} violation(s):\n" + String.Join("\n", failures |> List.truncate 20))
 
 let private timingGen =
     Gen.frequency
