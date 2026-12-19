@@ -37,6 +37,12 @@ let errorOf (id: int) = $"e{id}"
 
 /// Counts how many probes started and how many ended (their cleanup ran), and records the order
 /// of named events (acquire/release) for resource checks.
+/// Set by the Coyote tests (Effect.Coyote.Tests), where Coyote controls the scheduling: a run
+/// keeps the caller's SynchronizationContext (Coyote controls tasks through it), cancels after a
+/// Task.Delay (which Coyote controls and fires at any point) instead of a timer, and has no time
+/// limit, since Coyote reports a run that never ends as a deadlock.
+let mutable underCoyote = false
+
 type Tracker() =
     let mutable started = 0
     let mutable ended = 0
@@ -58,6 +64,12 @@ type Tracker() =
     member _.FailedIds = Set.ofSeq failedIds
     /// Records a defect thrown by something other than a probe (a consumer), under id.
     member _.RecordDeath(id: int) = diedIds.Enqueue id
+    /// The semaphore every Guarded node of the program shares.
+    member val Semaphore: Semaphore = Unchecked.defaultof<Semaphore> with get, set
+    /// The permits that Guarded nodes whose program may hang can hold forever, together.
+    member val HangingPermits = 0 with get, set
+    /// For each fiber forked without being joined: a wait for its end.
+    member val Forks = ConcurrentQueue<unit -> Task>() with get
 
     /// A probe with the given id: succeeds with id, fails with errorOf id, or dies with
     /// ProbeDefect id, after the given timing.
@@ -144,33 +156,77 @@ let classify (ex: exn) : Observed =
     | None -> Cancelled
 
 /// Runs an effect, cancelling it after cancelAfterMs when given, and waits at most limitMs.
-let observe (cancelAfterMs: int option) (limitMs: int) (eff: Effect<unit, string, int>) : Task<Observed> =
+/// Runs eff, cancelled after cancelAfterMs when given (before it starts for 0), and returns how it
+/// ended, or DidNotFinish if it hasn't ended after limitMs (no limit under Coyote).
+let rec observe (cancelAfterMs: int option) (limitMs: int) (eff: Effect<unit, string, int>) : Task<Observed> =
+    observeFull cancelAfterMs (fun () -> true) false limitMs eff
+
+/// observe, where the cancellation after cancelAfterMs (above 0) happens only if cancelIf () is
+/// still true then.
+and observeWhen (cancelAfterMs: int option) (cancelIf: unit -> bool) (limitMs: int) (eff: Effect<unit, string, int>) : Task<Observed> =
+    observeFull cancelAfterMs cancelIf false limitMs eff
+
+/// observeWhen that also cancels the run's token once the run has ended, when cancelAtEnd: what
+/// the run forked without joining must stop then.
+and observeFull
+    (cancelAfterMs: int option)
+    (cancelIf: unit -> bool)
+    (cancelAtEnd: bool)
+    (limitMs: int)
+    (eff: Effect<unit, string, int>)
+    : Task<Observed> =
     task {
         use cts = new CancellationTokenSource()
 
-        match cancelAfterMs with
-        | Some 0 -> cts.Cancel()
-        | Some ms -> cts.CancelAfter ms
-        | None -> ()
+        let canceller =
+            match cancelAfterMs with
+            | Some 0 ->
+                cts.Cancel()
+                Task.CompletedTask
+            | Some ms ->
+                Task.Run(fun () ->
+                    task {
+                        do! Task.Delay ms
+                        if cancelIf () then cts.Cancel()
+                    }
+                    :> Task)
+            | None -> Task.CompletedTask
 
         let started =
             try
-                Choice1Of2(Effect.runWithCancellation () cts.Token eff)
+                if underCoyote then
+                    // Effect.run would drop Coyote's SynchronizationContext.
+                    let (Effect f) = eff
+                    Choice1Of2(try f () cts.Token with ex -> Task.FromException<Result<int, string>> ex)
+                else
+                    Choice1Of2(Effect.runWithCancellation () cts.Token eff)
             with ex ->
                 Choice2Of2 ex
 
-        match started with
-        | Choice2Of2 ex -> return ThrewSynchronously ex
-        | Choice1Of2 running ->
-            let! winner = Task.WhenAny(running :> Task, Task.Delay limitMs)
+        let! observed =
+            task {
+                match started with
+                | Choice2Of2 ex -> return ThrewSynchronously ex
+                | Choice1Of2 running ->
+                    let! winner =
+                        if underCoyote then Task.FromResult(running :> Task)
+                        else Task.WhenAny(running :> Task, Task.Delay limitMs)
 
-            if not (obj.ReferenceEquals(winner, running)) then
-                return DidNotFinish
-            else
-                try
-                    match! running with
-                    | Ok v -> return Value v
-                    | Error e -> return TypedError e
-                with ex ->
-                    return classify ex
+                    if not (obj.ReferenceEquals(winner, running)) then
+                        return DidNotFinish
+                    else
+                        try
+                            match! running with
+                            | Ok v -> return Value v
+                            | Error e -> return TypedError e
+                        with ex ->
+                            return classify ex
+            }
+
+        if cancelAtEnd then
+            cts.Cancel()
+
+        // The canceller uses cts: it must be done before cts is disposed.
+        do! canceller
+        return observed
     }

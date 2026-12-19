@@ -54,6 +54,32 @@ let private matrix () : Prog list =
                   yield AcquireUseRelease(acq, u, rel)
                   yield Scoped(acq, u, rel)
 
+      // A waiter for the shared permits, cancelled (by a timeout, or a failing sibling) while
+      // another holds them: the permits must still reach the next waiter.
+      let holder = Guarded(2, Leaf { Outcome = Succeed; Timing = Delay 10 })
+      let quick = Guarded(2, Leaf { Outcome = Succeed; Timing = Sync })
+
+      yield ZipPar(holder, FlatMap(Timeout(1, quick), quick))
+      yield ZipPar(holder, CatchAll(ZipPar(Leaf { Outcome = Fail; Timing = Delay 2 }, quick), quick))
+      yield ZipPar(holder, FlatMap(RaceFirst [ Leaf { Outcome = Succeed; Timing = Delay 2 }; quick ], quick))
+
+      // One permit is held forever. A waiter for both gives up: the one behind it, for the free
+      // permit, must get through, and its failure stops the holder.
+      yield
+          ZipPar(
+              Guarded(1, Leaf { Outcome = Hang; Timing = Sync }),
+              FlatMap(Timeout(1, Guarded(2, Leaf { Outcome = Succeed; Timing = Sync })), Guarded(1, Leaf { Outcome = Fail; Timing = Sync }))
+          )
+
+      for a in leaves do
+          // Interrupted while running, or after it ended: nothing may still run afterwards.
+          yield ForkInterrupt(a, Leaf { Outcome = Succeed; Timing = Yield })
+          yield ForkInterrupt(a, Leaf { Outcome = Fail; Timing = Delay 2 })
+          // Forked fibers, three levels deep, stop when the run's token is cancelled.
+          yield Forked a
+          yield Forked(Forked(Forked a))
+          yield ZipPar(Forked(Forked a), Leaf { Outcome = Succeed; Timing = Delay 2 })
+
       for times in 0..2 do
           for first in syncSpecs do
               for second in syncSpecs do
@@ -100,11 +126,12 @@ let private specGen =
 let private finalizerGen = specGen |> Gen.map (fun s -> if s.Outcome = Hang then { s with Outcome = Succeed } else s)
 let private syncSpecGen = outcomeGen |> Gen.map (fun o -> { Outcome = o; Timing = Sync })
 
-let rec private progGen (depth: int) : Gen<Prog> =
+/// Random programs; Guarded nodes only where guardOk (never inside another Guarded).
+let rec private progGenWith (guardOk: bool) (depth: int) : Gen<Prog> =
     if depth <= 0 then
         Gen.map Leaf specGen
     else
-        let sub = progGen (depth - 1)
+        let sub = progGenWith guardOk (depth - 1)
 
         let some =
             gen {
@@ -142,7 +169,13 @@ let rec private progGen (depth: int) : Gen<Prog> =
               1, Gen.map2 (fun cs p -> Supervised(cs, p)) some sub
               1, Gen.map2 (fun n ps -> ForEachPar(n, ps)) (Gen.choose (1, 3)) some
               1, Gen.map2 (fun n ps -> MapEffectPar(n, ps)) (Gen.choose (1, 3)) some
-              1, Gen.map MergeAll some ]
+              1, Gen.map MergeAll some
+              (if guardOk then 3 else 0),
+              Gen.map2 (fun n p -> Guarded(n, p)) (Gen.choose (1, 2)) (progGenWith false (depth - 1))
+              1, Gen.map2 (fun a b -> ForkInterrupt(a, b)) sub sub
+              1, Gen.map Forked sub ]
+
+let private progGen = progGenWith true
 
 /// Smaller programs to try when one fails: its sub-programs.
 let rec private shrinkProg (prog: Prog) : seq<Prog> =
@@ -157,7 +190,12 @@ let rec private shrinkProg (prog: Prog) : seq<Prog> =
         | AcquireUseRelease(_, p, _)
         | Scoped(_, p, _)
         | Permit p
-        | Timeout(_, p) -> yield p
+        | Timeout(_, p)
+        | Guarded(_, p)
+        | Forked p -> yield p
+        | ForkInterrupt(a, b) ->
+            yield a
+            yield b
         | FlatMap(a, b)
         | CatchAll(a, b)
         | OrElse(a, b)
@@ -174,7 +212,7 @@ let rec private shrinkProg (prog: Prog) : seq<Prog> =
             yield! cs
     }
 
-let private caseGen =
+let caseGen =
     gen {
         let! prog = Gen.sized (fun size -> progGen (min 3 (size / 25 + 1)))
         let! cancel = Gen.frequency [ 3, Gen.constant None; 1, Gen.constant (Some 0); 1, Gen.choose (1, 20) |> Gen.map Some ]

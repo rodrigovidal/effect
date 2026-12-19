@@ -14,11 +14,30 @@ let private sources =
     [ for o in [ Succeed; Fail; Die ] do
           for t in [ Sync; Delay 2; Stubborn 3 ] -> Src [ spec Succeed Sync; spec o t ] ]
 
+/// Longer sources, so a buffer can hold several items when the upstream ends.
+let private longSources =
+    [ for o in [ Succeed; Fail; Die ] do
+          for t in [ Sync; Delay 2 ] -> Src [ spec Succeed Sync; spec Succeed Sync; spec Succeed Sync; spec o t ] ]
+
+/// Sources that hang after their items: what still runs when the consumer stops must be cancelled.
+let private hangingSources =
+    [ Src [ spec Succeed Sync; spec Hang Sync ]; Src [ spec Succeed Sync; spec Succeed Sync; spec Hang (Delay 2) ] ]
+
 let private consumers = [ ReadAll; StopAfter 1; DieAfter 1 ]
 let private finalizers = [ for o in [ Succeed; Fail; Die ] -> spec o Sync ] @ [ spec Die (Stubborn 3) ]
 
 let private matrix () : SProg list =
-    [ for a in sources do
+    [ for a in longSources @ hangingSources do
+          for capacity in [ 1; 2; 3 ] do
+              yield SBuffer(capacity, a)
+              yield STake(2, SBuffer(capacity, a))
+
+      for a in hangingSources do
+          yield SMapPar(2, a, [ spec Succeed Sync ])
+          yield SMerge [ a; Src [ spec Succeed Sync ] ]
+          yield SZip(a, Src [ spec Succeed Sync; spec Succeed Sync ])
+
+      for a in sources do
           yield SBuffer(1, a)
           yield STake(1, a)
           yield SMapPar(2, a, [ spec Succeed Sync ])
@@ -155,7 +174,7 @@ let private consumerGen =
           2, Gen.choose (1, 3) |> Gen.map StopAfter
           2, Gen.choose (1, 3) |> Gen.map DieAfter ]
 
-let private caseGen =
+let caseGen =
     gen {
         let! prog = Gen.sized (fun size -> sprogGen (min 3 (size / 25 + 1)))
         let! consumer = consumerGen

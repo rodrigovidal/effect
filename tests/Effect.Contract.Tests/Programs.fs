@@ -3,6 +3,7 @@
 module Eff.Contract.Programs
 
 open System
+open System.Threading.Tasks
 open Eff
 open Eff.Contract.Probes
 
@@ -33,6 +34,17 @@ type Prog =
     /// Stream.mapEffectPar over the programs: the same contract as ForEachPar.
     | MapEffectPar of maxParallel: int * Prog list
     | MergeAll of Prog list
+    /// Semaphore.withPermits n on the semaphore shared by every Guarded node of the program (2
+    /// permits), so they contend: their waiters are cancelled by timeouts, races and failures.
+    /// Never nested, which would deadlock.
+    | Guarded of permits: int * Prog
+    /// Forks the first program as a child fiber, runs the second, then interrupts the fiber
+    /// (Fiber.interrupt in an ensuring): the same contract as the second program, and the fiber
+    /// has stopped when it ends.
+    | ForkInterrupt of forked: Prog * Prog
+    /// Forks the program as a child fiber and returns 0 at once, without joining it. Once the run
+    /// has ended, its token is cancelled, and every fiber forked under it, however deep, must stop.
+    | Forked of Prog
 
 /// What a program may end with, according to the library's documented semantics.
 type Expected =
@@ -81,6 +93,42 @@ let private leafPreCancelled (id: int) (spec: Spec) =
 let private sums (valueSets: int list list) : int list =
     valueSets
     |> List.fold (fun acc vs -> [ for a in acc do for v in vs -> a + v ] |> List.distinct) [ 0 ]
+
+/// Every node of prog, prog included.
+let rec private nodes (prog: Prog) : Prog list =
+    prog
+    :: (match prog with
+        | Leaf _
+        | Retry _
+        | Repeat _ -> []
+        | Map p
+        | Fold p
+        | Ensuring(p, _)
+        | AcquireUseRelease(_, p, _)
+        | Scoped(_, p, _)
+        | Permit p
+        | Timeout(_, p)
+        | Guarded(_, p)
+        | Forked p -> nodes p
+        | FlatMap(a, b)
+        | CatchAll(a, b)
+        | OrElse(a, b)
+        | ZipPar(a, b)
+        | ForkInterrupt(a, b) -> nodes a @ nodes b
+        | RaceAll ps
+        | RaceFirst ps
+        | ForEachPar(_, ps)
+        | MapEffectPar(_, ps)
+        | MergeAll ps -> ps |> List.collect nodes
+        | Supervised(cs, p) -> (cs |> List.collect nodes) @ nodes p)
+
+let private mayHang (prog: Prog) =
+    nodes prog
+    |> List.exists (function
+        | Leaf s -> s.Outcome = Hang
+        | Retry(_, specs)
+        | Repeat(_, specs) -> specs |> List.exists (fun s -> s.Outcome = Hang)
+        | _ -> false)
 
 /// Builds the effect for prog, using tracker for the probes, and its model. Probe ids come from
 /// nextId, in the order the program is written.
@@ -276,6 +324,43 @@ let rec compile (tracker: Tracker) (nextId: int ref) (prog: Prog) : Effect<unit,
             |> List.choose id
             |> Set.ofList }
 
+    | Guarded(n, p) ->
+        let eff, m = compile tracker nextId p
+        // Already cancelled: it doesn't wait for permits, so the program never runs. It may wait
+        // for them forever when the other Guarded nodes that may hang can hold too many of the 2.
+        let heldForever = tracker.HangingPermits - (if mayHang p then n else 0)
+
+        Semaphore.withPermits n tracker.Semaphore eff,
+        { m with
+            Outcomes = (if heldForever + n > 2 then m.Outcomes.Add H else m.Outcomes)
+            PreCancelled = Set.singleton X }
+
+    | ForkInterrupt(p, q) ->
+        let effP, mp = compile tracker nextId p
+        let effQ, mq = compile tracker nextId q
+
+        effect {
+            let! fiber = EffectConcurrency.forkEffect effP
+            return! effQ |> Effect.ensuring (Fiber.interrupt fiber)
+        },
+        // How the fiber ends is not reported: interrupt ignores it.
+        { mq with DieIds = mq.DieIds + mp.DieIds }
+
+    | Forked p ->
+        let effP, mp = compile tracker nextId p
+
+        EffectConcurrency.forkEffect effP
+        |> Effect.map (fun fiber ->
+            tracker.Forks.Enqueue(fun () ->
+                let (Effect wait) = Fiber.await fiber
+                wait () Threading.CancellationToken.None :> Task)
+
+            0),
+        { Outcomes = Set.singleton (V 0)
+          PreCancelled = Set.singleton (V 0)
+          OnCancel = Set.empty
+          DieIds = mp.DieIds }
+
     | ZipPar(p, q) ->
         let effP, mp = compile tracker nextId p
         let effQ, mq = compile tracker nextId q
@@ -439,12 +524,34 @@ let rec compile (tracker: Tracker) (nextId: int ref) (prog: Prog) : Effect<unit,
 
 /// Runs prog once and returns the contract violations found, if any. cancelAfterMs cancels the run
 /// from outside; a program that may hang is always cancelled (after 15 ms when not asked to).
-let violations (prog: Prog) (cancelAfterMs: int option) : string list =
+let violationsAsync (prog: Prog) (cancelAfterMs: int option) : Task<string list> = task {
     let tracker = Tracker()
+    let all = nodes prog
+    tracker.Semaphore <- (Semaphore.make 2 |> Effect.run ()).Result |> Result.defaultWith (fun () -> failwith "unreachable")
+    tracker.HangingPermits <- all |> List.sumBy (function Guarded(n, p) when mayHang p -> n | _ -> 0)
+    let forks = all |> List.exists (function Forked _ -> true | _ -> false)
     let eff, model = compile tracker (ref 0) prog
     let cancelAt = if cancelAfterMs.IsNone && hasH model.Outcomes then Some 15 else cancelAfterMs
     let cancelled = cancelAt.IsSome
-    let observed = (observe cancelAt 5000 eff).GetAwaiter().GetResult()
+    let! observed = observeFull cancelAt (fun () -> true) forks 5000 eff
+
+    // Fibers forked without being joined stop once the run's token is cancelled: wait for each
+    // (a fiber may start only after the run has returned), for 5 s at most outside Coyote, which
+    // reports one that never ends as a deadlock. A fiber forked by one of them is queued before
+    // that one ends.
+    if forks then
+        let mutable next = tracker.Forks.TryDequeue()
+
+        while fst next do
+            let ended = task { try do! (snd next) () with _ -> () }
+
+            if underCoyote then
+                do! ended
+            else
+                let! _ = Task.WhenAny(ended, Task.Delay 5000)
+                ()
+
+            next <- tracker.Forks.TryDequeue()
 
     let accepted =
         match observed, cancelAt with
@@ -466,16 +573,25 @@ let violations (prog: Prog) (cancelAfterMs: int option) : string list =
         | ThrewSynchronously _, _
         | DidNotFinish, _ -> false
 
-    [ if not accepted then
-          let expected =
-              String.Join(", ", (if cancelAt = Some 0 then model.PreCancelled else model.Outcomes) |> Seq.map (sprintf "%A"))
-          let how = match cancelAt with Some ms -> $"cancelled after {ms} ms" | None -> "not cancelled"
-          yield $"ended with {observed} ({how}); expected one of [{expected}]"
+    return
+        [ if not accepted then
+              let expected =
+                  String.Join(", ", (if cancelAt = Some 0 then model.PreCancelled else model.Outcomes) |> Seq.map (sprintf "%A"))
+              let how = match cancelAt with Some ms -> $"cancelled after {ms} ms" | None -> "not cancelled"
+              yield $"ended with {observed} ({how}); expected one of [{expected}]"
 
-      // Checked once the run has ended: nothing it started may still be running.
-      match observed with
-      | DidNotFinish
-      | ThrewSynchronously _ -> ()
-      | _ ->
-          if tracker.Running <> 0 then
-              yield $"{tracker.Running} probe(s) still running after the effect returned" ]
+          // Checked once the run has ended: nothing it started may still be running.
+          match observed with
+          | DidNotFinish
+          | ThrewSynchronously _ -> ()
+          | _ ->
+              if tracker.Running <> 0 then
+                  if forks then
+                      yield $"{tracker.Running} probe(s) still running after the run returned and its token was cancelled"
+                  else
+                      yield $"{tracker.Running} probe(s) still running after the effect returned" ]
+}
+
+/// violationsAsync, waited for.
+let violations (prog: Prog) (cancelAfterMs: int option) : string list =
+    (violationsAsync prog cancelAfterMs).GetAwaiter().GetResult()
