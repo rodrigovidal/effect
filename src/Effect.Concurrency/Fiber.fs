@@ -29,8 +29,10 @@ type internal LinkedSource private (cts: CancellationTokenSource) =
     static let live = ConcurrentDictionary<CancellationToken, LinkedSource>()
     let token = cts.Token
     let gate = obj ()
-    let over = TaskCompletionSource()
     let mutable children = 0
+    // The source of the token this one's owner was started on, if it is one: told when this one
+    // is over, so it stays linked until then.
+    let mutable parent: LinkedSource = Unchecked.defaultof<LinkedSource>
     let mutable ownerDone = false
     let mutable disposed = false
 
@@ -38,9 +40,6 @@ type internal LinkedSource private (cts: CancellationTokenSource) =
     member _.Token = token
     member _.IsCancellationRequested = cts.IsCancellationRequested
     member _.Cancel() = cts.Cancel()
-
-    /// Completes once the source is disposed: its owner and all its descendants have ended.
-    member _.Over: Task = over.Task
 
     /// Under the lock: disposes the source if it is over, and says whether it did.
     member private _.DisposeIfOver() =
@@ -60,35 +59,44 @@ type internal LinkedSource private (cts: CancellationTokenSource) =
                 children <- children + 1
                 true)
 
+    /// Called once the source is over (disposed): its owner and all its descendants have ended.
+    member private _.Over() =
+        if not (isNull (box parent)) then
+            parent.RemoveChild()
+
     member private this.RemoveChild() =
         if lock gate (fun () ->
             children <- children - 1
             this.DisposeIfOver()) then
-            over.TrySetResult() |> ignore
+            this.Over()
 
     /// The owner is done with the source.
     member this.Dispose() =
         if lock gate (fun () ->
             ownerDone <- true
             this.DisposeIfOver()) then
-            over.TrySetResult() |> ignore
+            this.Over()
 
     interface IDisposable with
         member this.Dispose() = this.Dispose()
+
+    /// How many sources are not yet disposed (for tests).
+    static member LiveCount = live.Count
 
     static member Create(parent: CancellationToken) : LinkedSource =
         let source = new LinkedSource(CancellationTokenSource.CreateLinkedTokenSource(parent))
         live.[source.Token] <- source
         source
 
-    /// Records child, the source of a fiber started on parent, so the source of parent (if it is
-    /// one) stays linked until child is over.
+    /// Records child, the source of a fiber about to start on parent, so the source of parent (if
+    /// it is one) stays linked until child is over. Before the fiber starts: the child may be
+    /// over as soon as it has.
     static member TrackChild(parent: CancellationToken, child: LinkedSource) =
         match live.TryGetValue(parent) with
-        | true, source when source.TryAddChild() ->
-            child.Over.ContinueWith((fun (_: Task) -> source.RemoveChild()), TaskContinuationOptions.ExecuteSynchronously)
-            |> ignore
+        | true, source when source.TryAddChild() -> child.SetParent source
         | _ -> ()
+
+    member private _.SetParent(source: LinkedSource) = parent <- source
 
 type Fiber<'E, 'A> =
     { Task: Task<Result<'A, 'E>>
@@ -207,13 +215,28 @@ module EffectConcurrency =
     /// the parent interrupts the fiber; it is released as soon as the fiber finishes.
     let private start (f: 'R -> CancellationToken -> Task<Result<'A, 'E>>) (r: 'R) (parentCt: CancellationToken) : Fiber<'E, 'A> =
         let source = LinkedSource.Create parentCt
-        let fiberTask = TaskHelper.runAsync (fun () -> f r source.Token) source.Token
         // The fiber stays a child of parentCt's owner even after that owner ends, and its own
         // source is unlinked from parentCt (so a long-lived parent doesn't accumulate
         // registrations) once the fiber and the fibers it forked have ended.
         LinkedSource.TrackChild(parentCt, source)
-        fiberTask.ContinueWith((fun (_: Task) -> source.Dispose()), TaskContinuationOptions.ExecuteSynchronously)
-        |> ignore
+
+        // The fiber releases its source as it ends, however it ends; no continuation, so a tool
+        // that controls task scheduling (Coyote) sees it too.
+        let fiberTask =
+            TaskHelper.runAsync
+                (fun () ->
+                    if source.IsCancellationRequested then
+                        // Interrupted before it started: it never runs.
+                        source.Dispose()
+                        Task.FromCanceled<Result<'A, 'E>>(source.Token)
+                    else
+                        task {
+                            try
+                                return! f r source.Token
+                            finally
+                                source.Dispose()
+                        })
+                CancellationToken.None
 
         { Task = fiberTask
           CancellationSource = source.Source }
