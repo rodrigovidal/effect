@@ -13,8 +13,7 @@ type Reply =
     | Price of decimal
     | Fail of PriceError
     | Throw of exn
-    /// Doesn't answer for a day on the current clock: in a test, it hangs until cancelled.
-    /// (A day and not forever: TestClock counts finite sleeps only in PendingSleepCount.)
+    /// Never answers: it hangs until cancelled.
     | Hang
 
 /// A provider that answers each call with the next reply (the last one repeats) and records
@@ -46,7 +45,7 @@ type ScriptedProvider(replies: Reply list) =
                     | Fail error -> return! Effect.fail error
                     | Throw ex -> return raise ex
                     | Hang ->
-                        do! Clock.sleep (TimeSpan.FromDays 1.0)
+                        do! Clock.sleep Timeout.InfiniteTimeSpan
                         return 0m
                 } }
 

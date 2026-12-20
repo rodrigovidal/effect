@@ -28,7 +28,7 @@ do! advanceWhenSleeping clock 2 (ms 200.0)   // the second
 let! result = result
 ```
 
-Count every sleep that's pending: a `timeout` is a sleep too. Sleeps of `Timeout.InfiniteTimeSpan` aren't counted, so a fake that hangs sleeps for a long finite time instead.
+Count every sleep that's pending: a `timeout` is a sleep too, and so is a sleep of `Timeout.InfiniteTimeSpan` until it is cancelled.
 
 **Move the clock for time-based state.** `clock.Advance` moves the time even when nothing sleeps, and `Clock.now` reads it. The cache test checks a 60-second TTL this way.
 

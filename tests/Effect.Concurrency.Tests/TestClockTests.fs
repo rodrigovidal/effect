@@ -1,6 +1,7 @@
 module Eff.Tests.TestClockTests
 
 open System
+open System.Threading
 open System.Threading.Tasks
 open Xunit
 open Eff
@@ -140,6 +141,31 @@ let ``PendingSleepCount tracks waiters`` () =
 
         clock.AdvanceByMillis 100
         let! _ = resultTask
+        Assert.Equal(0, clock.PendingSleepCount)
+    }
+
+[<Fact>]
+let ``an infinite sleep is pending until it is cancelled`` () =
+    task {
+        let clock = TestClock()
+        use cts = new CancellationTokenSource()
+
+        let resultTask: Task<Result<unit, unit>> =
+            clock.SleepTimeSpan Timeout.InfiniteTimeSpan
+            |> Effect.runWithCancellation () cts.Token
+
+        let! hasSleeper = clock.WaitForSleepers(1)
+        Assert.True(hasSleeper)
+        Assert.Equal(1, clock.PendingSleepCount)
+
+        // No amount of virtual time wakes it.
+        clock.Advance(TimeSpan.FromDays 365.0)
+        Assert.Equal(1, clock.PendingSleepCount)
+        Assert.False(resultTask.IsCompleted)
+
+        cts.Cancel()
+        let! ex = Assert.ThrowsAnyAsync<OperationCanceledException>(fun () -> resultTask :> Task)
+        Assert.NotNull(ex)
         Assert.Equal(0, clock.PendingSleepCount)
     }
 

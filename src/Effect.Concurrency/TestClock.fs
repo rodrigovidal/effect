@@ -23,6 +23,9 @@ type TestClock() =
     let mutable currentTime = DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero)
     let lockObj = obj ()
     let sleepers = SortedDictionary<DateTimeOffset, ResizeArray<TaskCompletionSource<unit>>>()
+    // Sleeps of Timeout.InfiniteTimeSpan: no Advance wakes them, but they are pending until
+    // cancelled, so WaitForSleepers sees them.
+    let mutable foreverCount = 0
 
     let addSleeper (wakeTime: DateTimeOffset) (tcs: TaskCompletionSource<unit>) =
         match sleepers.TryGetValue(wakeTime) with
@@ -94,11 +97,12 @@ type TestClock() =
             let tcs = TaskCompletionSource<unit>()
             let forever = ms = -1L
 
-            // A wake time that is not in the future is due now. A sleep forever is never
-            // registered: no Advance can reach it.
+            // A wake time that is not in the future is due now. A sleep forever is only
+            // counted: no Advance can reach it.
             let wake =
                 lock lockObj (fun () ->
                     if forever then
+                        foreverCount <- foreverCount + 1
                         DateTimeOffset.MaxValue
                     else
                         let whole = TimeSpan.FromMilliseconds(float ms)
@@ -117,8 +121,9 @@ type TestClock() =
             // A cancelled sleep is forgotten, so it doesn't count as pending any more.
             use _ =
                 ct.Register(fun () ->
-                    if not forever then
-                        lock lockObj (fun () -> removeSleeper wake tcs)
+                    lock lockObj (fun () ->
+                        if forever then foreverCount <- foreverCount - 1
+                        else removeSleeper wake tcs)
 
                     tcs.TrySetCanceled(ct) |> ignore)
 
@@ -164,8 +169,10 @@ type TestClock() =
 
         drain ()
 
+    /// The sleeps waiting on this clock, sleeps of Timeout.InfiniteTimeSpan included (until they
+    /// are cancelled).
     member _.PendingSleepCount =
-        lock lockObj (fun () -> sleepers.Values |> Seq.sumBy (fun list -> list.Count))
+        lock lockObj (fun () -> foreverCount + (sleepers.Values |> Seq.sumBy (fun list -> list.Count)))
 
     /// Waits (polling, up to timeout ms, 1000 by default) until at least count sleeps are
     /// pending; false if they never are. A sleep is pending as soon as it is registered, a moment
