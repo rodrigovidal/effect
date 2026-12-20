@@ -1039,6 +1039,212 @@ module Stream =
                 return endOfReader stoppedEarly consumed outcome
             })
 
+    /// Runs the upstream once, at once, on the thread pool, handing each item to the branch
+    /// route picks (-1: to every branch) through a buffer of capacity items per branch. See
+    /// broadcast and partition.
+    let private fanOut
+        (n: int)
+        (capacity: int)
+        (route: 'A -> int)
+        (scope: Scope<'R, 'E>)
+        (Stream upstream: Stream<'R, 'E, 'A>)
+        : Effect<'R, 'E, Stream<'R, 'E, 'A> list> =
+        Effect(fun r ct ->
+            task {
+                if capacity < 1 then
+                    raise (ArgumentOutOfRangeException(nameof capacity, capacity, "A branch needs a buffer of at least 1 item."))
+
+                ct.ThrowIfCancellationRequested()
+
+                let cts = LinkedSource.Create ct
+
+                let channels =
+                    Array.init n (fun _ ->
+                        Channel.CreateBounded<'A>(
+                            BoundedChannelOptions(capacity, FullMode = BoundedChannelFullMode.Wait, SingleReader = true)
+                        ))
+
+                // The branches still reading: the upstream stops once none is left.
+                let live = ref n
+                // Set once a branch has reported the upstream's defect, so the scope doesn't again.
+                let defectReported = ref false
+                let producer: Task<Choice<Result<unit, 'E>, exn>> ref = ref null
+
+                let finalizer =
+                    Effect(fun _ _ ->
+                        task {
+                            cts.Cancel()
+
+                            if not (isNull producer.Value) then
+                                let! outcome = producer.Value
+                                cts.Dispose()
+
+                                match outcome with
+                                | Choice2Of2 ex when isDefect ex && not (Volatile.Read(&defectReported.contents)) -> return rethrow ex
+                                | _ -> return Ok()
+                            else
+                                cts.Dispose()
+                                return Ok()
+                        })
+
+                let (Effect register) = Scope.addFinalizer finalizer scope
+
+                match! register r ct with
+                | Error e -> return Error e
+                | Ok() ->
+                    // Waits for room in branch i, unless it has stopped reading.
+                    let write (i: int) (a: 'A) : Task =
+                        task {
+                            try
+                                do! channels.[i].Writer.WriteAsync(a, cts.Token)
+                            with :? ChannelClosedException ->
+                                ()
+                        }
+
+                    let wantsMore () = if Volatile.Read(&live.contents) > 0 then more else stop
+
+                    let emit (a: 'A) : Task<bool> =
+                        if Volatile.Read(&live.contents) = 0 then
+                            stop
+                        else
+                            match route a with
+                            | -1 ->
+                                // Every branch: the slow path only from the first that is full.
+                                let mutable i = 0
+
+                                while i < n && channels.[i].Writer.TryWrite a do
+                                    i <- i + 1
+
+                                if i = n then
+                                    wantsMore ()
+                                else
+                                    task {
+                                        for j in i .. n - 1 do
+                                            if j = i || not (channels.[j].Writer.TryWrite a) then
+                                                do! write j a
+
+                                        return Volatile.Read(&live.contents) > 0
+                                    }
+                            | i when channels.[i].Writer.TryWrite a -> wantsMore ()
+                            | i ->
+                                task {
+                                    do! write i a
+                                    return Volatile.Read(&live.contents) > 0
+                                }
+
+                    producer.Value <-
+                        Task.Run<Choice<Result<unit, 'E>, exn>>(fun () ->
+                            task {
+                                let! outcome = attempt (fun () -> upstream r cts.Token emit)
+
+                                for channel in channels do
+                                    channel.Writer.TryComplete() |> ignore
+
+                                return outcome
+                            })
+
+                    let branch (i: int) : Stream<'R, 'E, 'A> =
+                        let started = ref 0
+
+                        Stream(fun _ ct emit ->
+                            task {
+                                if Interlocked.Exchange(&started.contents, 1) = 1 then
+                                    raise (InvalidOperationException("A branch of broadcast or partition can only be run once."))
+
+                                let reader = channels.[i].Reader
+                                let mutable stoppedEarly = false
+
+                                let! consumed =
+                                    attempt (fun () ->
+                                        task {
+                                            ct.ThrowIfCancellationRequested()
+                                            let mutable go = true
+                                            let mutable steps = 0
+
+                                            while go do
+                                                let! available = reader.WaitToReadAsync(ct)
+
+                                                if not available then
+                                                    go <- false
+                                                else
+                                                    match reader.TryRead() with
+                                                    | true, item ->
+                                                        let! wantsMore = emit item
+
+                                                        if not wantsMore then
+                                                            stoppedEarly <- true
+                                                            go <- false
+
+                                                        steps <- steps + 1
+
+                                                        if steps % YieldEvery = 0 then
+                                                            do! Task.Yield()
+                                                    | false, _ -> ()
+                                        })
+
+                                // This branch reads no more: the upstream no longer waits for it.
+                                channels.[i].Writer.TryComplete() |> ignore
+                                let last = Interlocked.Decrement(&live.contents) = 0
+
+                                let report (outcome: Choice<Result<unit, 'E>, exn>) =
+                                    match outcome with
+                                    | Choice2Of2 ex when isDefect ex -> Volatile.Write(&defectReported.contents, true)
+                                    | _ -> ()
+
+                                if consumed.IsChoice1Of2 && not stoppedEarly then
+                                    // The upstream is over: its outcome is this branch's.
+                                    let! outcome = producer.Value
+                                    report outcome
+                                    return outcomeOf outcome
+                                elif last then
+                                    // No branch wants more: the upstream is cancelled and awaited.
+                                    cts.Cancel()
+                                    let! outcome = producer.Value
+                                    report outcome
+                                    return endOfReader stoppedEarly consumed outcome
+                                else
+                                    match consumed with
+                                    | Choice2Of2 ex -> return rethrow ex
+                                    | Choice1Of2() -> return Ok()
+                            })
+
+                    return Ok(List.init n branch)
+            })
+
+    /// Runs the stream once and hands every item to each of n streams (the branches): each gets
+    /// all the items, in order, through a buffer of capacity items of its own. The upstream
+    /// starts at once, on the thread pool, and waits while any branch still reading has a full
+    /// buffer, so it goes at the pace of the slowest: run the branches at the same time (merge,
+    /// zip, forked fibers), and run every one of them, or the upstream waits forever for the
+    /// one that isn't (until the scope closes). A branch can be run once; one that ends early
+    /// (its consumer stopped or died, or it was cancelled) gets no more items and holds nobody
+    /// back, and once every branch has ended that way, the upstream is cancelled and the last
+    /// of them awaits it. A branch that reads to the end ends as the upstream did: every branch
+    /// gets its typed error, or its defect. Closing the scope cancels the upstream and waits
+    /// for it, and reports its defect if no branch did; a typed error no branch read is
+    /// dropped. The branches run their consumers on their own token, and the upstream on the
+    /// token of the effect that started it.
+    let broadcast (n: int) (capacity: int) (scope: Scope<'R, 'E>) (stream: Stream<'R, 'E, 'A>) : Effect<'R, 'E, Stream<'R, 'E, 'A> list> =
+        if n < 1 then
+            raise (ArgumentOutOfRangeException(nameof n, n, "Broadcast needs at least one branch."))
+
+        fanOut n capacity (fun _ -> -1) scope stream
+
+    /// Splits the stream in two: the items predicate holds for, and the others, in order, each
+    /// through a buffer of capacity items. The upstream runs once, as with broadcast, whose rules
+    /// apply: run both streams at the same time, since the upstream waits while the one an item
+    /// goes to has a full buffer. Once one of them has ended early, its items are dropped.
+    let partition
+        (predicate: 'A -> bool)
+        (capacity: int)
+        (scope: Scope<'R, 'E>)
+        (stream: Stream<'R, 'E, 'A>)
+        : Effect<'R, 'E, Stream<'R, 'E, 'A> * Stream<'R, 'E, 'A>> =
+        fanOut 2 capacity (fun a -> if predicate a then 0 else 1) scope stream
+        |> Effect.map (function
+            | [ matching; rest ] -> matching, rest
+            | _ -> invalidOp "partition makes two streams")
+
     /// A timer on the current clock (see Clock) that can be dropped before it fires.
     type private Timer(delay: TimeSpan) =
         let cts = new CancellationTokenSource()

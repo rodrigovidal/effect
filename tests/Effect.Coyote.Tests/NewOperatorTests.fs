@@ -1,6 +1,7 @@
 /// The stream operators added after the review rounds (flatMapPar, groupedWithin, debounce,
-/// retry), under every interleaving Coyote explores. Coyote also fires their timers (Task.Delay
-/// on the live clock) at any point, so time-based groups and quiet periods end anywhere.
+/// retry, broadcast, partition), under every interleaving Coyote explores. Coyote also fires
+/// their timers (Task.Delay on the live clock) at any point, so time-based groups and quiet
+/// periods end anywhere.
 module Eff.Tests.Coyote.NewOperatorTests
 
 open System
@@ -214,4 +215,135 @@ let ``retry runs the stream again from the start, and a stop is final`` () =
             Specification.Assert((r = Choice1Of2(Ok())), sprintf "retry ended with %A" r)
             Specification.Assert((List.ofSeq got = [ 1; 1 ]), sprintf "the consumer got %A" (List.ofSeq got))
             Specification.Assert((runs.Value = 2), sprintf "the stream ran %d times" runs.Value)
+        })
+
+/// Runs build in a scope: its value, or the exception it ended with, once the scope is closed.
+/// Calls the effect directly: Effect.run would start it outside Coyote's scheduler.
+let private scoped (build: Scope<unit, string> -> Effect<unit, string, 'T>) : Task<Choice<Result<'T, string>, exn>> =
+    task {
+        try
+            let (Effect f) = Effect.scoped build
+            let! r = f () CancellationToken.None
+            return Choice1Of2 r
+        with ex ->
+            return Choice2Of2 ex
+    }
+
+/// Runs every branch at once, each with its own consumer.
+let private runAll (branches: (Stream<unit, string, 'A> * ('A -> Task<bool>)) list) : Effect<unit, string, Choice<Result<unit, string>, exn> list> =
+    Effect(fun _ _ ->
+        task {
+            let! results = Task.WhenAll(branches |> List.map (fun (b, emit) -> run b emit))
+            return Ok(List.ofArray results)
+        })
+
+[<Fact>]
+let ``broadcast gives every branch every item, in order, and leaves nothing running`` () =
+    check "broadcast/items" (fun () ->
+        task {
+            let running = ref 0
+            let consumers = List.init 3 (fun _ -> collector ())
+
+            let! r =
+                scoped (fun scope ->
+                    effect {
+                        let! branches = yielding running [ 1..4 ] |> Stream.broadcast 3 1 scope
+                        return! runAll (List.zip branches (consumers |> List.map snd))
+                    })
+
+            Specification.Assert((r = Choice1Of2(Ok(List.replicate 3 (Choice1Of2(Ok()))))), sprintf "broadcast ended with %A" r)
+
+            for got, _ in consumers do
+                Specification.Assert((List.ofSeq got = [ 1..4 ]), sprintf "a branch got %A" (List.ofSeq got))
+
+            Specification.Assert((running.Value = 0), "the upstream still runs")
+        })
+
+[<Fact>]
+let ``broadcast: a branch that stops holds nobody back`` () =
+    check "broadcast/one-stops" (fun () ->
+        task {
+            let running = ref 0
+            let calls = ref 0
+
+            let stopping (_: int) =
+                Interlocked.Increment(&calls.contents) |> ignore
+                Task.FromResult false
+
+            let got, emit = collector ()
+
+            let! r =
+                scoped (fun scope ->
+                    effect {
+                        let! branches = yielding running [ 1..4 ] |> Stream.broadcast 2 1 scope
+                        return! runAll [ branches.[0], stopping; branches.[1], emit ]
+                    })
+
+            Specification.Assert((r = Choice1Of2(Ok [ Choice1Of2(Ok()); Choice1Of2(Ok()) ])), sprintf "broadcast ended with %A" r)
+            Specification.Assert((calls.Value = 1), sprintf "the stopped branch was called %d times" calls.Value)
+            Specification.Assert((List.ofSeq got = [ 1..4 ]), sprintf "the other branch got %A" (List.ofSeq got))
+            Specification.Assert((running.Value = 0), "the upstream still runs")
+        })
+
+[<Fact>]
+let ``broadcast: once every branch stops, the upstream is stopped`` () =
+    check "broadcast/all-stop" (fun () ->
+        task {
+            let running = ref 0
+            let stopAfter k =
+                let calls = ref 0
+                fun (_: int) -> Task.FromResult(Interlocked.Increment(&calls.contents) < k)
+
+            let! r =
+                scoped (fun scope ->
+                    effect {
+                        let! branches = Stream.concat (yielding running [ 1; 2; 3 ]) (hanging running) |> Stream.broadcast 2 2 scope
+                        return! runAll [ branches.[0], stopAfter 1; branches.[1], stopAfter 2 ]
+                    })
+
+            Specification.Assert((r = Choice1Of2(Ok [ Choice1Of2(Ok()); Choice1Of2(Ok()) ])), sprintf "broadcast ended with %A" r)
+            Specification.Assert((running.Value = 0), "the upstream still runs")
+        })
+
+[<Fact>]
+let ``broadcast: every branch gets the upstream's typed error after its items`` () =
+    check "broadcast/error" (fun () ->
+        task {
+            let running = ref 0
+            let consumers = List.init 2 (fun _ -> collector ())
+
+            let! r =
+                scoped (fun scope ->
+                    effect {
+                        let! branches = Stream.concat (yielding running [ 1; 2 ]) (Stream.fail "e") |> Stream.broadcast 2 1 scope
+                        return! runAll (List.zip branches (consumers |> List.map snd))
+                    })
+
+            Specification.Assert((r = Choice1Of2(Ok [ Choice1Of2(Error "e"); Choice1Of2(Error "e") ])), sprintf "broadcast ended with %A" r)
+
+            for got, _ in consumers do
+                Specification.Assert((List.ofSeq got = [ 1; 2 ]), sprintf "a branch got %A" (List.ofSeq got))
+
+            Specification.Assert((running.Value = 0), "the upstream still runs")
+        })
+
+[<Fact>]
+let ``partition splits the items in order between its two sides`` () =
+    check "partition/items" (fun () ->
+        task {
+            let running = ref 0
+            let evens, emitEven = collector ()
+            let odds, emitOdd = collector ()
+
+            let! r =
+                scoped (fun scope ->
+                    effect {
+                        let! e, o = yielding running [ 1..6 ] |> Stream.partition (fun x -> x % 2 = 0) 1 scope
+                        return! runAll [ e, emitEven; o, emitOdd ]
+                    })
+
+            Specification.Assert((r = Choice1Of2(Ok [ Choice1Of2(Ok()); Choice1Of2(Ok()) ])), sprintf "partition ended with %A" r)
+            Specification.Assert((List.ofSeq evens = [ 2; 4; 6 ]), sprintf "the evens were %A" (List.ofSeq evens))
+            Specification.Assert((List.ofSeq odds = [ 1; 3; 5 ]), sprintf "the odds were %A" (List.ofSeq odds))
+            Specification.Assert((running.Value = 0), "the upstream still runs")
         })

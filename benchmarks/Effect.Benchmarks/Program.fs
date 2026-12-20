@@ -297,6 +297,35 @@ type NewStreamBenchmarks() =
          |> Stream.runFold 0 (fun acc g -> acc + List.sum g)
          |> Effect.run ()).Result
 
+/// broadcast and partition, against a buffer that also runs its upstream on the thread pool.
+[<MemoryDiagnoser>]
+[<SimpleJob(iterationCount = 20)>]
+type FanOutBenchmarks() =
+
+    let items = [ 1..1000 ]
+
+    [<Benchmark(Baseline = true, Description = "Stream.buffer 16, 1000")>]
+    member _.Buffer() : Result<int, string> =
+        (Stream.fromList items |> Stream.buffer 16 |> Stream.runFold 0 (+) |> Effect.run ()).Result
+
+    [<Benchmark(Description = "Stream.broadcast 2 x 16, 1000, merged")>]
+    member _.Broadcast() : Result<int, string> =
+        (Effect.scoped (fun scope ->
+            effect {
+                let! branches = Stream.fromList items |> Stream.broadcast 2 16 scope
+                return! Stream.mergeAll branches |> Stream.runFold 0 (+)
+            })
+         |> Effect.run ()).Result
+
+    [<Benchmark(Description = "Stream.partition 16, 1000, merged")>]
+    member _.Partition() : Result<int, string> =
+        (Effect.scoped (fun scope ->
+            effect {
+                let! evens, odds = Stream.fromList items |> Stream.partition (fun x -> x % 2 = 0) 16 scope
+                return! Stream.merge evens odds |> Stream.runFold 0 (+)
+            })
+         |> Effect.run ()).Result
+
 [<EntryPoint>]
 let main args =
     // Pass --filter '*Overhead*' (or any BenchmarkDotNet argument) to run a subset.
@@ -307,7 +336,8 @@ let main args =
                typeof<ErrorHandlingBenchmarks>
                typeof<StreamBenchmarks>
                typeof<FiberBenchmarks>
-               typeof<NewStreamBenchmarks> |]
+               typeof<NewStreamBenchmarks>
+               typeof<FanOutBenchmarks> |]
         )
         .Run(args)
     |> ignore

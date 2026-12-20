@@ -33,6 +33,7 @@
     <Compile Include="StreamRound6Tests.fs" />
     <Compile Include="Round6ReviewTests.fs" />
     <Compile Include="StreamConcurrentOperatorTests.fs" />
+    <Compile Include="StreamFanOutTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

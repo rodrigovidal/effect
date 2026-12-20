@@ -39,6 +39,17 @@ let private matrix () : SProg list =
           yield SRetry(1, a)
           yield SRepeat(1, a)
 
+      for a in sources @ longSources @ hangingSources do
+          for capacity in [ 1; 2 ] do
+              yield SBroadcast(capacity, a)
+              yield SBroadcastTake(capacity, 1, a)
+              yield SPartition(capacity, a)
+
+      for a in sources do
+          for fin in finalizers do
+              yield SBroadcast(1, SEnsuring(a, fin))
+              yield SPartition(1, SEnsuring(a, fin))
+
       for a in longSources @ hangingSources do
           for size in [ 1; 3 ] do
               yield SGroupedWithin(size, 5, a)
@@ -169,7 +180,10 @@ let rec private sprogGen (depth: int) : Gen<SProg> =
               1, Gen.map3 (fun size ms p -> SGroupedWithin(size, ms, p)) (Gen.choose (1, 3)) (Gen.choose (1, 10)) sub
               1, Gen.map2 (fun ms p -> SDebounce(ms, p)) (Gen.choose (1, 10)) sub
               1, Gen.map2 (fun n p -> SRetry(n, p)) (Gen.choose (0, 2)) sub
-              1, Gen.map2 (fun n p -> SRepeat(n, p)) (Gen.choose (0, 2)) sub ]
+              1, Gen.map2 (fun n p -> SRepeat(n, p)) (Gen.choose (0, 2)) sub
+              1, Gen.map2 (fun n p -> SBroadcast(n, p)) (Gen.choose (1, 3)) sub
+              1, Gen.map3 (fun n k p -> SBroadcastTake(n, k, p)) (Gen.choose (1, 3)) (Gen.choose (1, 3)) sub
+              1, Gen.map2 (fun n p -> SPartition(n, p)) (Gen.choose (1, 3)) sub ]
 
 let rec private shrinkSProg (prog: SProg) : seq<SProg> =
     seq {
@@ -185,7 +199,10 @@ let rec private shrinkSProg (prog: SProg) : seq<SProg> =
         | SGroupedWithin(_, _, p)
         | SDebounce(_, p)
         | SRetry(_, p)
-        | SRepeat(_, p) -> yield p
+        | SRepeat(_, p)
+        | SBroadcast(_, p)
+        | SBroadcastTake(_, _, p)
+        | SPartition(_, p) -> yield p
         | SFlatMapPar(_, p, ps) ->
             yield p
             yield! ps
