@@ -21,6 +21,7 @@ Run examples:
 dotnet run --project examples/url-shortener
 dotnet run --project examples/todo-api
 dotnet run --project examples/feed-aggregator
+dotnet run --project examples/sensor-pipeline   # console tour of debounce, groupedWithin, flatMapPar, retry/repeat
 ```
 
 Coverage:

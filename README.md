@@ -251,6 +251,28 @@ let program =
     |> Stream.buffer 32
     |> Stream.runForEachEffect save
 
+// Crawl up to 4 feeds at once, each feed's entries as a stream of its own
+let entries =
+    Stream.fromList feeds
+    |> Stream.flatMapPar 4 (fun feed -> Stream.fromEffect (fetchFeed feed) |> Stream.flatMap Stream.fromList)
+
+// Write events in batches of 100, or whatever came in the last second
+let program =
+    events
+    |> Stream.groupedWithin 100 (TimeSpan.FromSeconds 1.0)
+    |> Stream.runForEachEffect insertBatch
+
+// Search only once the user stops typing for 300 ms
+let suggestions =
+    keystrokes
+    |> Stream.debounce (TimeSpan.FromMilliseconds 300.0)
+    |> Stream.mapEffect search
+
+// Reconnect a dropped feed with backoff; the stream starts again from the beginning
+let ticks =
+    priceFeed
+    |> Stream.retry (Schedule.exponentialN (TimeSpan.FromMilliseconds 100.0) 5)
+
 // Timeout
 let withTimeout =
     slowOperation ()
@@ -399,7 +421,7 @@ Delays are capped at `Schedule.longestDelay` (about 49 days, the most `Task.Dela
 | `Queue` | `bounded`, `unbounded`, `put`, `take`, `offer`, `poll`, `size`, `isEmpty`, `isFull` |
 | `Semaphore` | `make`, `withPermit`, `withPermits`, `available` (waiters served in order) |
 | `Hub` | `bounded`, `unbounded`, `publish`, `subscribe` (scoped), `subscriberCount`; `Subscription.take`, `Subscription.poll` |
-| `Stream` | `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `map`, `filter`, `flatMap`, `take`, `drop`, `grouped`, `throttle`, `merge`, `mergeAll`, `choose`, `dropWhile`, `takeUntil`, `distinctUntilChanged`, `zipWithIndex`, `zip`, `zipWith`, `buffer`, `mapEffectPar`, `catchAll`, `ensuring`, `acquireRelease`, `fromHub`, `runCollect`, `runForEach`, `runFold`, `runDrain` |
+| `Stream` | Sources: `empty`, `succeed`, `fail`, `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `repeatEffectN`, `fromQueue`, `fromHub`, `acquireRelease`. Transforms: `map`, `mapEffect`, `filter`, `filterEffect`, `choose`, `tap`, `scan`, `flatMap`, `concat`, `take`, `drop`, `takeWhile`, `dropWhile`, `takeUntil`, `distinctUntilChanged`, `zipWithIndex`, `grouped`, `mapError`, `catchAll`, `ensuring`, `retry`, `repeat`. Concurrent and timed: `mapEffectPar`, `flatMapPar`, `merge`, `mergeAll`, `zip`, `zipWith`, `buffer`, `throttle`, `groupedWithin`, `debounce`. Running: `runCollect`, `runForEach`, `runForEachEffect`, `runFold`, `runDrain`, `runCount`, `runHead`, `runLast`, `toQueue` |
 | `TestClock` | An `IClock` for `Clock.withClock`: `Advance`, `AdvanceByMillis`, `Set` (only forward; concurrent calls add up), `Now`, `PendingSleepCount`, `WaitForSleepers`, and `Sleep`/`SleepTimeSpan` to sleep on it directly |
 | Combinators | `zipPar` (the first failure cancels the other), `forEachPar` / `collectAllPar` (bounded parallelism), `raceAll` (first success), `raceFirst` (first result), `timeout`, `supervised` (children are cancelled and awaited when the parent ends) |
 
@@ -411,10 +433,14 @@ Delays are capped at `Schedule.longestDelay` (about 49 days, the most `Task.Dela
 | `FileSystem` | `IFileSystem` | `readAllText`, `readAllBytes`, `readLines`, `writeAllText`, `writeAllBytes`, `appendText`, `exists` (file or directory), `delete`, `copy`, `move`, `createDirectory`, `listFiles`, `listDirectories` |
 | `Console` | `IConsole` | `readLine`, `writeLine`, `write`, `writeError`, `testConsole` |
 
-## Running the example
+## Running the examples
 
 ```bash
-dotnet run --project examples/Example
+dotnet run --project examples/Example            # a tour of the core API
+dotnet run --project examples/sensor-pipeline    # debounce, groupedWithin, flatMapPar, Stream.retry/repeat
+dotnet run --project examples/url-shortener      # web API (Firefly)
+dotnet run --project examples/todo-api           # web API (Firefly)
+dotnet run --project examples/feed-aggregator    # web API that fetches feeds concurrently (Firefly)
 ```
 
 ## Running tests
