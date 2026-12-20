@@ -729,17 +729,21 @@ module Stream =
 
     // ── Merge ───────────────────────────────────────────────────
 
+    /// How many items the streams of flatMapPar may produce ahead of the consumer, together.
+    [<Literal>]
+    let private FlatMapParAhead = 16
+
     /// Runs f for each item of the upstream and the streams it returns at the same time, up to
     /// maxParallel of them at once (the upstream waits for a free slot), emitting their items as
-    /// they come, one at a time. The first failure (typed error or defect), of the upstream, of
-    /// f or of a stream, cancels everything else and ends flatMapPar with it. A defect is never
+    /// they come, one at a time; the streams may run ahead of the consumer by a few items
+    /// together. The first failure (typed error or defect), of the upstream, of f, of a stream or
+    /// of the consumer, cancels everything else and ends flatMapPar with it. A defect is never
     /// hidden: the defects of streams that end after it (a cleanup that died, say) come with it,
     /// in an AggregateException, and win over a typed error that came first. When the consumer
     /// stops, everything is cancelled, and a typed error that comes after that is ignored (as
     /// with take), though a defect never is. The upstream and every stream started have ended
-    /// before flatMapPar returns. Items are handed to the consumer one at a time, so a consumer
-    /// that waits, while handling an item, for something another stream only produces after
-    /// emitting, deadlocks.
+    /// before flatMapPar returns. A consumer that waits, while handling an item, for something
+    /// the streams only produce after several more items, deadlocks.
     let flatMapPar (maxParallel: int) (f: 'A -> Stream<'R, 'E, 'B>) (Stream upstream) : Stream<'R, 'E, 'B> =
         Stream(fun r ct emit ->
             task {
@@ -748,9 +752,17 @@ module Stream =
 
                 // Already cancelled: start nothing.
                 ct.ThrowIfCancellationRequested()
-                use gate = new SemaphoreSlim(1, 1)
                 use slots = new SemaphoreSlim(maxParallel, maxParallel)
                 use cts = LinkedSource.Create ct
+
+                // The streams write their items here; only this task reads them and calls the
+                // consumer, so it is never called twice at once, nor after it stopped or died.
+                let channel =
+                    Channel.CreateBounded<'B>(
+                        BoundedChannelOptions(FlatMapParAhead, FullMode = BoundedChannelFullMode.Wait, SingleReader = true)
+                    )
+
+                // Set when nothing more is to be emitted: a failure, or the consumer is done.
                 let stopped = ref false
                 // Set when the consumer wants no more items.
                 let consumerStopped = ref false
@@ -759,35 +771,6 @@ module Stream =
                 // Defects after the first failure: cleanups that died while being cancelled
                 // because of it, say. Never hidden.
                 let laterDefects = ResizeArray<exn>()
-
-                let safeEmit b =
-                    task {
-                        do! gate.WaitAsync(cts.Token)
-
-                        try
-                            if Volatile.Read(&stopped.contents) then
-                                return false
-                            else
-                                let! wantsMore =
-                                    task {
-                                        try
-                                            return! emit b
-                                        with ex ->
-                                            // The consumer died: no stream may call it again.
-                                            Volatile.Write(&stopped.contents, true)
-                                            return rethrow ex
-                                    }
-
-                                if not wantsMore then
-                                    // The consumer is done: stop everything.
-                                    Volatile.Write(&consumerStopped.contents, true)
-                                    Volatile.Write(&stopped.contents, true)
-                                    cts.Cancel()
-
-                                return wantsMore
-                        finally
-                            gate.Release() |> ignore
-                    }
 
                 // Records an outcome if it is the first failure.
                 let record (outcome: Choice<Result<unit, 'E>, exn>) =
@@ -815,38 +798,103 @@ module Stream =
                             | Choice2Of2 ex -> lock failureLock (fun () -> laterDefects.Add ex)
                             | _ -> ()
 
-                // Only the upstream adds to it, one item at a time; read once the upstream has ended.
-                let running = ResizeArray<Task>()
+                // What the streams call for each item.
+                let produce (b: 'B) : Task<bool> =
+                    if Volatile.Read(&stopped.contents) then stop
+                    elif channel.Writer.TryWrite b then more
+                    else
+                        task {
+                            do! channel.Writer.WriteAsync(b, cts.Token)
+                            return not (Volatile.Read(&stopped.contents))
+                        }
 
-                let! upstreamOutcome =
-                    attempt (fun () ->
-                        upstream r cts.Token (fun a ->
-                            task {
-                                if Volatile.Read(&stopped.contents) then
-                                    return false
-                                else
-                                    do! slots.WaitAsync(cts.Token)
+                // Runs the upstream, starting a stream per item, then waits for all of them and
+                // closes the channel. Never throws.
+                let producers =
+                    Task.Run<unit>(fun () ->
+                        task {
+                            // Only the upstream adds to it, one item at a time; read once it has ended.
+                            let running = ResizeArray<Task>()
 
-                                    running.Add(
+                            let! upstreamOutcome =
+                                attempt (fun () ->
+                                    upstream r cts.Token (fun a ->
                                         task {
-                                            try
-                                                let! outcome =
-                                                    attempt (fun () ->
-                                                        Task.Run<Result<unit, 'E>>(fun () ->
-                                                            let (Stream run) = f a
-                                                            run r cts.Token safeEmit))
+                                            if Volatile.Read(&stopped.contents) then
+                                                return false
+                                            else
+                                                do! slots.WaitAsync(cts.Token)
 
-                                                record outcome
-                                            finally
-                                                slots.Release() |> ignore
-                                        }
-                                    )
+                                                running.Add(
+                                                    task {
+                                                        try
+                                                            let! outcome =
+                                                                attempt (fun () ->
+                                                                    Task.Run<Result<unit, 'E>>(fun () ->
+                                                                        let (Stream run) = f a
+                                                                        run r cts.Token produce))
 
-                                    return not (Volatile.Read(&stopped.contents))
-                            }))
+                                                            record outcome
+                                                        finally
+                                                            slots.Release() |> ignore
+                                                    }
+                                                )
 
-                record upstreamOutcome
-                let! _ = Task.WhenAll(running)
+                                                return not (Volatile.Read(&stopped.contents))
+                                        }))
+
+                            record upstreamOutcome
+                            let! _ = Task.WhenAll(running)
+                            channel.Writer.TryComplete() |> ignore
+                        })
+
+                let! consumed =
+                    attempt (fun () ->
+                        task {
+                            let mutable go = true
+                            let mutable steps = 0
+
+                            while go do
+                                let! available = channel.Reader.WaitToReadAsync(ct)
+
+                                if not available then
+                                    go <- false
+                                else
+                                    let mutable reading = true
+
+                                    while go && reading do
+                                        // After a failure, nothing more is emitted.
+                                        if Volatile.Read(&stopped.contents) then
+                                            go <- false
+                                        else
+                                            match channel.Reader.TryRead() with
+                                            | true, b ->
+                                                let! wantsMore = emit b
+
+                                                if not wantsMore then
+                                                    // The consumer is done: stop everything.
+                                                    Volatile.Write(&consumerStopped.contents, true)
+                                                    Volatile.Write(&stopped.contents, true)
+                                                    cts.Cancel()
+                                                    go <- false
+
+                                                steps <- steps + 1
+
+                                                if steps % YieldEvery = 0 then
+                                                    do! Task.Yield()
+                                            | false, _ -> reading <- false
+                        })
+
+                match consumed with
+                | Choice2Of2 ex ->
+                    // The consumer died (a failure, never hidden), or the caller cancelled.
+                    Volatile.Write(&stopped.contents, true)
+                    record (Choice2Of2 ex)
+                    cts.Cancel()
+                | Choice1Of2() -> ()
+
+                // Whatever happened, nothing may outlive the stream.
+                do! producers
 
                 // A defect is never hidden, not even by a typed error that came first or by the
                 // caller's cancellation.
@@ -870,8 +918,9 @@ module Stream =
     /// AggregateException, and win over a typed error that came first. When the consumer stops,
     /// all of them are cancelled, and a typed error that comes after that is ignored (as with
     /// take), though a defect never is. Every stream has ended before mergeAll returns. Items are
-    /// handed to the consumer one at a time, so a consumer that waits, while handling an item,
-    /// for something another merged stream only produces after emitting, deadlocks.
+    /// handed to the consumer one at a time, and the streams may run a few items ahead of it: a
+    /// consumer that waits, while handling an item, for something the streams only produce after
+    /// several more items, deadlocks.
     let mergeAll (streams: Stream<'R, 'E, 'A> list) : Stream<'R, 'E, 'A> =
         match streams with
         | [] -> empty
