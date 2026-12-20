@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 dotnet build                    # Build all projects
-dotnet test                     # Run all tests across 5 test projects (under a minute)
+dotnet test                     # Run all tests across 5 test projects plus the examples/testing tests (under a minute)
 dotnet test --filter "FullyQualifiedName~CoreTests"  # Run a single test file
 dotnet pack --configuration Release --output ./nupkgs  # Create NuGet packages
 ```
@@ -22,6 +22,10 @@ dotnet run --project examples/url-shortener
 dotnet run --project examples/todo-api
 dotnet run --project examples/feed-aggregator
 dotnet run --project examples/sensor-pipeline   # console tour of debounce, groupedWithin, flatMapPar, retry/repeat
+dotnet run --project examples/job-queue        # supervised worker pool, Semaphore, Deferred, graceful shutdown
+dotnet run --project examples/event-bus        # Hub, scoped subscriptions, Stream.partition/broadcast
+dotnet run --project examples/link-checker     # Layers + Effect.Platform CLI, runs offline (--live for real HTTP)
+dotnet test examples/testing/tests             # testing Effect code with fakes and TestClock
 ```
 
 Coverage:

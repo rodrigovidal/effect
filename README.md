@@ -501,6 +501,10 @@ Delays are capped at `Schedule.longestDelay` (about 49 days, the most `Task.Dela
 ```bash
 dotnet run --project examples/Example            # a tour of the core API
 dotnet run --project examples/sensor-pipeline    # debounce, groupedWithin, flatMapPar, Stream.retry/repeat
+dotnet run --project examples/job-queue          # worker pool: Queue, supervised fibers, Semaphore, clean shutdown
+dotnet run --project examples/event-bus          # Hub pub/sub, scoped subscriptions, Stream.partition/broadcast
+dotnet run --project examples/link-checker       # CLI wired with Layers: forEachPar, timeouts, retries, Effect.Platform
+dotnet test examples/testing/tests               # how to test Effect code: fakes, TestClock, defects, cancellation
 dotnet run --project examples/url-shortener      # web API (Firefly)
 dotnet run --project examples/todo-api           # web API (Firefly)
 dotnet run --project examples/feed-aggregator    # web API that fetches feeds concurrently (Firefly)
