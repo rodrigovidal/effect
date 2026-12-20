@@ -30,6 +30,16 @@ type SProg =
     | SCatchAll of SProg * handler: SProg
     | STake of int * SProg
     | SConcat of SProg * SProg
+    /// Stream.flatMapPar: the kth item of the upstream in a run runs the kth program (none past
+    /// the last).
+    | SFlatMapPar of maxParallel: int * SProg * inners: SProg list
+    /// Stream.groupedWithin, flattened back into items: the same items, in the same order.
+    | SGroupedWithin of size: int * ms: int * SProg
+    | SDebounce of ms: int * SProg
+    /// Stream.retry with Schedule.recurs times.
+    | SRetry of times: int * SProg
+    /// Stream.repeat with Schedule.recurs times.
+    | SRepeat of times: int * SProg
 
 /// How the run consumes the stream.
 type Consumer =
@@ -50,9 +60,13 @@ type private Compiled =
       /// For a stream whose items come in a fixed order: the items it emits when nothing
       /// cancels it and the consumer reads everything, and whether it then ends successfully
       /// (false: with a failure after those items). None when the order is not fixed.
-      Items: (int list * bool) option }
+      Items: (int list * bool) option
+      /// For a debounced stream of a fixed order: the items of the upstream. What comes out
+      /// keeps their order and always ends with the last of them.
+      Debounced: int list option }
 
-let rec private compile (tracker: Tracker) (nextId: int ref) (finalizers: ResizeArray<int * int * int>) (prog: SProg) : Compiled =
+/// runs: how many times the stream may be run (a retry or repeat around it runs it again).
+let rec private compile (tracker: Tracker) (nextId: int ref) (finalizers: ResizeArray<int * int * int * int>) (runs: int) (prog: SProg) : Compiled =
     let fresh () =
         nextId.Value <- nextId.Value + 1
         nextId.Value
@@ -65,14 +79,15 @@ let rec private compile (tracker: Tracker) (nextId: int ref) (finalizers: Resize
 
         { Stream = Stream.fromList [ 0 .. probes.Length - 1 ] |> Stream.mapEffect (fun i -> probes.[i])
           MayHang = specs |> List.exists (fun s -> s.Outcome = Hang)
-          Items = Some(succeeding, succeeding.Length = specs.Length) }
+          Items = Some(succeeding, succeeding.Length = specs.Length)
+          Debounced = None }
 
     | SEnsuring(p, finSpec) ->
         let first = nextId.Value + 1
-        let inner = compile tracker nextId finalizers p
+        let inner = compile tracker nextId finalizers runs p
         let last = nextId.Value
         let finId = fresh ()
-        finalizers.Add((finId, first, last))
+        finalizers.Add((finId, first, last, runs))
         let finalizer = tracker.Probe(finId, finSpec) |> Effect.map ignore
         // A finalizer that fails or dies makes a stream that ended successfully end with that
         // failure, after the same items.
@@ -80,31 +95,31 @@ let rec private compile (tracker: Tracker) (nextId: int ref) (finalizers: Resize
         { inner with Stream = inner.Stream |> Stream.ensuring finalizer; Items = items }
 
     | SBuffer(capacity, p) ->
-        let inner = compile tracker nextId finalizers p
+        let inner = compile tracker nextId finalizers runs p
         { inner with Stream = inner.Stream |> Stream.buffer capacity }
 
     | SZip(a, b) ->
-        let ca = compile tracker nextId finalizers a
-        let cb = compile tracker nextId finalizers b
-        { Stream = Stream.zipWith (+) ca.Stream cb.Stream; MayHang = ca.MayHang || cb.MayHang; Items = None }
+        let ca = compile tracker nextId finalizers runs a
+        let cb = compile tracker nextId finalizers runs b
+        { Stream = Stream.zipWith (+) ca.Stream cb.Stream; MayHang = ca.MayHang || cb.MayHang; Items = None; Debounced = None }
 
     | SMerge ps ->
-        let cs = ps |> List.map (compile tracker nextId finalizers)
-        { Stream = cs |> List.map (fun c -> c.Stream) |> Stream.mergeAll; MayHang = cs |> List.exists (fun c -> c.MayHang); Items = None }
+        let cs = ps |> List.map (compile tracker nextId finalizers runs)
+        { Stream = cs |> List.map (fun c -> c.Stream) |> Stream.mergeAll; MayHang = cs |> List.exists (fun c -> c.MayHang); Items = None; Debounced = None }
 
     | SMapPar(n, p, items) ->
-        let inner = compile tracker nextId finalizers p
+        let inner = compile tracker nextId finalizers runs p
         let firstId = nextId.Value + 1
         nextId.Value <- nextId.Value + items.Length
         let item = tracker.Sequence(firstId, items)
 
         { Stream = inner.Stream |> Stream.mapEffectPar n (fun _ -> item)
           MayHang = inner.MayHang || items |> List.exists (fun s -> s.Outcome = Hang)
-          Items = None }
+          Items = None; Debounced = None }
 
     | SCatchAll(p, h) ->
-        let cp = compile tracker nextId finalizers p
-        let ch = compile tracker nextId finalizers h
+        let cp = compile tracker nextId finalizers runs p
+        let ch = compile tracker nextId finalizers runs h
         // A stream that ends successfully never reaches its handler; otherwise which failure it
         // ended with (a typed error, or a defect the handler doesn't see) isn't tracked.
         let items =
@@ -112,31 +127,74 @@ let rec private compile (tracker: Tracker) (nextId: int ref) (finalizers: Resize
             | Some(_, true) -> cp.Items
             | _ -> None
 
-        { Stream = cp.Stream |> Stream.catchAll (fun _ -> ch.Stream); MayHang = cp.MayHang || ch.MayHang; Items = items }
+        { Stream = cp.Stream |> Stream.catchAll (fun _ -> ch.Stream); MayHang = cp.MayHang || ch.MayHang; Items = items; Debounced = None }
 
     | STake(k, p) ->
-        let inner = compile tracker nextId finalizers p
+        let inner = compile tracker nextId finalizers runs p
         let items =
             inner.Items
             |> Option.map (fun (xs, ok) -> List.truncate k xs, ok || xs.Length >= k)
 
-        { inner with Stream = inner.Stream |> Stream.take k; Items = items }
+        { inner with Stream = inner.Stream |> Stream.take k; Items = items; Debounced = None }
 
     | SConcat(a, b) ->
-        let ca = compile tracker nextId finalizers a
-        let cb = compile tracker nextId finalizers b
+        let ca = compile tracker nextId finalizers runs a
+        let cb = compile tracker nextId finalizers runs b
         let items =
             match ca.Items, cb.Items with
             | Some(xs, true), Some(ys, ok) -> Some(xs @ ys, ok)
             | Some(xs, false), _ -> Some(xs, false)
             | _ -> None
 
-        { Stream = Stream.concat ca.Stream cb.Stream; MayHang = ca.MayHang || cb.MayHang; Items = items }
+        { Stream = Stream.concat ca.Stream cb.Stream; MayHang = ca.MayHang || cb.MayHang; Items = items; Debounced = None }
+
+    | SFlatMapPar(n, outer, inners) ->
+        let co = compile tracker nextId finalizers runs outer
+        let cis = inners |> List.map (compile tracker nextId finalizers runs) |> List.toArray
+        let started = ref 0
+
+        let inner _ =
+            let k = Interlocked.Increment(&started.contents) - 1
+            if k < cis.Length then cis.[k].Stream else Stream.empty
+
+        let (Stream run) = co.Stream |> Stream.flatMapPar n inner
+
+        { Stream =
+            Stream(fun r ct emit ->
+                // Each run starts from the first program.
+                Volatile.Write(&started.contents, 0)
+                run r ct emit)
+          MayHang = co.MayHang || cis |> Array.exists (fun c -> c.MayHang)
+          Items = None
+          Debounced = None }
+
+    | SGroupedWithin(size, ms, p) ->
+        let inner = compile tracker nextId finalizers runs p
+
+        { inner with
+            Stream =
+                inner.Stream
+                |> Stream.groupedWithin size (TimeSpan.FromMilliseconds(float ms))
+                |> Stream.flatMap Stream.fromList }
+
+    | SDebounce(ms, p) ->
+        let inner = compile tracker nextId finalizers runs p
+        // Only a debounce of a stream whose order is fixed, read to the end, is checked.
+        let debounced = inner.Items |> Option.map fst
+        { inner with Stream = inner.Stream |> Stream.debounce (TimeSpan.FromMilliseconds(float ms)); Items = None; Debounced = debounced }
+
+    | SRetry(times, p) ->
+        let inner = compile tracker nextId finalizers (runs * (times + 1)) p
+        { inner with Stream = inner.Stream |> Stream.retry (Schedule.recurs times); Items = None; Debounced = None }
+
+    | SRepeat(times, p) ->
+        let inner = compile tracker nextId finalizers (runs * (times + 1)) p
+        { inner with Stream = inner.Stream |> Stream.repeat (Schedule.recurs times); Items = None; Debounced = None }
 
 let private check (autoCancel: bool) (prog: SProg) (consumer: Consumer) (cancelAfterMs: int option) : Threading.Tasks.Task<string list> = task {
     let tracker = Tracker()
-    let finalizers = ResizeArray<int * int * int>()
-    let compiled = compile tracker (ref ConsumerId) finalizers prog
+    let finalizers = ResizeArray<int * int * int * int>()
+    let compiled = compile tracker (ref ConsumerId) finalizers 1 prog
     // A stream that may hang is cancelled (after 15 ms when not asked to), unless the check is
     // that it ends on its own.
     let autoCancelled = autoCancel && cancelAfterMs.IsNone && compiled.MayHang
@@ -226,6 +284,23 @@ let private check (autoCancel: bool) (prog: SProg) (consumer: Consumer) (cancelA
                   yield $"delivered {got}, expected {expected}"
           | _ -> ()
 
+          // A debounced stream of a fixed order keeps the order and always ends with the last item.
+          match compiled.Debounced, cancelAt, consumer with
+          | Some items, None, ReadAll ->
+              let got = List.ofSeq delivered
+
+              let rec isSubsequence (xs: int list) (ys: int list) =
+                  match xs, ys with
+                  | [], _ -> true
+                  | _, [] -> false
+                  | x :: xt, y :: yt -> if x = y then isSubsequence xt yt else isSubsequence xs yt
+
+              if not (isSubsequence got items) then
+                  yield $"debounce delivered {got}, not in the order of {items}"
+              elif not items.IsEmpty && List.tryLast got <> List.tryLast items then
+                  yield $"debounce delivered {got}, without the last item of {items}"
+          | _ -> ()
+
           // The consumer is never called once it stopped or died.
           if callsAfterEnd > 0 then
               let how = match consumer with DieAfter _ -> "died" | _ -> "stopped"
@@ -240,12 +315,12 @@ let private check (autoCancel: bool) (prog: SProg) (consumer: Consumer) (cancelA
                   yield $"{tracker.Running} probe(s) still running after the run returned"
 
               // A finalizer runs once if its stream started anything, and never more.
-              for (finId, first, last) in finalizers do
+              for (finId, first, last, maxRuns) in finalizers do
                   let runs = startedIds |> List.filter ((=) finId) |> List.length
                   let innerStarted = startedIds |> List.exists (fun id -> id >= first && id <= last)
 
-                  if runs > 1 then
-                      yield $"finalizer {finId} ran {runs} times"
+                  if runs > maxRuns then
+                      yield $"finalizer {finId} ran {runs} times, more than the {maxRuns} run(s) of its stream"
                   elif innerStarted && runs = 0 then
                       yield $"finalizer {finId} never ran, though its stream started" ]
 }

@@ -32,6 +32,17 @@ let private matrix () : SProg list =
               yield SBuffer(capacity, a)
               yield STake(2, SBuffer(capacity, a))
 
+      for a in sources @ hangingSources do
+          yield SFlatMapPar(2, Src [ spec Succeed Sync; spec Succeed Sync ], [ a; Src [ spec Succeed (Delay 2) ] ])
+          yield SFlatMapPar(1, a, [ Src [ spec Succeed Sync ]; Src [ spec Fail (Delay 2) ] ])
+          yield SDebounce(5, a)
+          yield SRetry(1, a)
+          yield SRepeat(1, a)
+
+      for a in longSources @ hangingSources do
+          for size in [ 1; 3 ] do
+              yield SGroupedWithin(size, 5, a)
+
       for a in hangingSources do
           yield SMapPar(2, a, [ spec Succeed Sync ])
           yield SMerge [ a; Src [ spec Succeed Sync ] ]
@@ -147,7 +158,18 @@ let rec private sprogGen (depth: int) : Gen<SProg> =
                  }
               1, Gen.map2 (fun a b -> SCatchAll(a, b)) sub sub
               1, Gen.map2 (fun k p -> STake(k, p)) (Gen.choose (1, 3)) sub
-              1, Gen.map2 (fun a b -> SConcat(a, b)) sub sub ]
+              1, Gen.map2 (fun a b -> SConcat(a, b)) sub sub
+              2, gen {
+                  let! n = Gen.choose (1, 3)
+                  let! outer = sub
+                  let! k = Gen.choose (1, 3)
+                  let! inners = Gen.listOfLength k sub
+                  return SFlatMapPar(n, outer, inners)
+                 }
+              1, Gen.map3 (fun size ms p -> SGroupedWithin(size, ms, p)) (Gen.choose (1, 3)) (Gen.choose (1, 10)) sub
+              1, Gen.map2 (fun ms p -> SDebounce(ms, p)) (Gen.choose (1, 10)) sub
+              1, Gen.map2 (fun n p -> SRetry(n, p)) (Gen.choose (0, 2)) sub
+              1, Gen.map2 (fun n p -> SRepeat(n, p)) (Gen.choose (0, 2)) sub ]
 
 let rec private shrinkSProg (prog: SProg) : seq<SProg> =
     seq {
@@ -159,7 +181,14 @@ let rec private shrinkSProg (prog: SProg) : seq<SProg> =
         | SEnsuring(p, _)
         | SBuffer(_, p)
         | SMapPar(_, p, _)
-        | STake(_, p) -> yield p
+        | STake(_, p)
+        | SGroupedWithin(_, _, p)
+        | SDebounce(_, p)
+        | SRetry(_, p)
+        | SRepeat(_, p) -> yield p
+        | SFlatMapPar(_, p, ps) ->
+            yield p
+            yield! ps
         | SZip(a, b)
         | SCatchAll(a, b)
         | SConcat(a, b) ->

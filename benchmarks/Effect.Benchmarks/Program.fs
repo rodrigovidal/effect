@@ -162,11 +162,153 @@ type ErrorHandlingBenchmarks() =
         |> Effect.flatMap (fun x -> Effect.succeed (x * 2))
         |> Effect.run ()).Result
 
+[<MemoryDiagnoser>]
+[<SimpleJob(iterationCount = 20)>]
+type StreamBenchmarks() =
+
+    let items = [ 1..1000 ]
+
+    [<Benchmark(Baseline = true, Description = "Raw List map/filter/sum 1000")>]
+    member _.RawList() : int =
+        items |> List.map (fun x -> x * 2) |> List.filter (fun x -> x % 3 = 0) |> List.sum
+
+    [<Benchmark(Description = "Stream map/filter/runFold 1000")>]
+    member _.StreamPipeline() : Result<int, string> =
+        (Stream.fromList items
+         |> Stream.map (fun x -> x * 2)
+         |> Stream.filter (fun x -> x % 3 = 0)
+         |> Stream.runFold 0 (+)
+         |> Effect.run ()).Result
+
+    [<Benchmark(Description = "Stream mapEffect/runFold 1000")>]
+    member _.StreamMapEffect() : Result<int, string> =
+        (Stream.fromList items
+         |> Stream.mapEffect (fun x -> Effect.succeed (x * 2))
+         |> Stream.runFold 0 (+)
+         |> Effect.run ()).Result
+
+    [<Benchmark(Description = "Stream.mergeAll 4 x 250")>]
+    member _.MergeAll() : Result<int, string> =
+        (Stream.mergeAll [ for k in 0..3 -> Stream.fromList [ k * 250 .. k * 250 + 249 ] ]
+         |> Stream.runFold 0 (+)
+         |> Effect.run ()).Result
+
+[<MemoryDiagnoser>]
+[<SimpleJob(iterationCount = 20)>]
+type FiberBenchmarks() =
+
+    [<Benchmark(Baseline = true, Description = "Raw Task.Run + await 100x")>]
+    member _.RawTaskRun() : int =
+        (task {
+            let mutable sum = 0
+
+            for i in 1..100 do
+                let! v = Task.Run(fun () -> i)
+                sum <- sum + v
+
+            return sum
+        }).Result
+
+    [<Benchmark(Description = "forkEffect + join 100x")>]
+    member _.ForkJoin() : Result<int, string> =
+        let program: Effect<unit, string, int> =
+            effect {
+                let mutable sum = 0
+
+                for i in 1..100 do
+                    let! fiber = EffectConcurrency.forkEffect (Effect.succeed i)
+                    let! v = Fiber.join fiber
+                    sum <- sum + v
+
+                return sum
+            }
+
+        (Effect.run () program).Result
+
+    [<Benchmark(Description = "zipPar 100x")>]
+    member _.ZipPar() : Result<int, string> =
+        let program: Effect<unit, string, int> =
+            effect {
+                let mutable sum = 0
+
+                for i in 1..100 do
+                    let! a, b = EffectConcurrency.zipPar (Effect.succeed i) (Effect.succeed 1)
+                    sum <- sum + a + b
+
+                return sum
+            }
+
+        (Effect.run () program).Result
+
+    [<Benchmark(Description = "forEachPar 8 over 100")>]
+    member _.ForEachPar() : Result<int, string> =
+        (EffectConcurrency.forEachPar 8 [ 1..100 ] (fun i -> Effect.succeed (i * 2))
+         |> Effect.map List.sum
+         |> Effect.run ()).Result
+
+    [<Benchmark(Description = "raceFirst of 3, 100x")>]
+    member _.RaceFirst() : Result<int, string> =
+        let program: Effect<unit, string, int> =
+            effect {
+                let mutable sum = 0
+
+                for i in 1..100 do
+                    let! v = EffectConcurrency.raceFirst [ Effect.succeed i; Effect.succeed 0; Effect.succeed 0 ]
+                    sum <- sum + v
+
+                return sum
+            }
+
+        (Effect.run () program).Result
+
+/// The concurrent stream operators.
+[<MemoryDiagnoser>]
+[<SimpleJob(iterationCount = 20)>]
+type NewStreamBenchmarks() =
+
+    let items = [ 1..1000 ]
+
+    [<Benchmark(Baseline = true, Description = "Stream map/runFold 1000")>]
+    member _.Plain() : Result<int, string> =
+        (Stream.fromList items |> Stream.map (fun x -> x * 2) |> Stream.runFold 0 (+) |> Effect.run ()).Result
+
+    [<Benchmark(Description = "Stream.buffer 16, 1000")>]
+    member _.Buffer() : Result<int, string> =
+        (Stream.fromList items |> Stream.buffer 16 |> Stream.runFold 0 (+) |> Effect.run ()).Result
+
+    [<Benchmark(Description = "Stream.mapEffectPar 4, 1000")>]
+    member _.MapEffectPar() : Result<int, string> =
+        (Stream.fromList items
+         |> Stream.mapEffectPar 4 (fun x -> Effect.succeed (x * 2))
+         |> Stream.runFold 0 (+)
+         |> Effect.run ()).Result
+
+    [<Benchmark(Description = "Stream.flatMapPar 4, 10 x 100")>]
+    member _.FlatMapPar() : Result<int, string> =
+        (Stream.range 0 10
+         |> Stream.flatMapPar 4 (fun k -> Stream.range (k * 100) 100)
+         |> Stream.runFold 0 (+)
+         |> Effect.run ()).Result
+
+    [<Benchmark(Description = "Stream.groupedWithin 50, 1000")>]
+    member _.GroupedWithin() : Result<int, string> =
+        (Stream.fromList items
+         |> Stream.groupedWithin 50 (TimeSpan.FromSeconds 1.0)
+         |> Stream.runFold 0 (fun acc g -> acc + List.sum g)
+         |> Effect.run ()).Result
+
 [<EntryPoint>]
 let main args =
     // Pass --filter '*Overhead*' (or any BenchmarkDotNet argument) to run a subset.
     BenchmarkSwitcher
-        .FromTypes([| typeof<EffectOverheadBenchmarks>; typeof<ConcurrencyBenchmarks>; typeof<ErrorHandlingBenchmarks> |])
+        .FromTypes(
+            [| typeof<EffectOverheadBenchmarks>
+               typeof<ConcurrencyBenchmarks>
+               typeof<ErrorHandlingBenchmarks>
+               typeof<StreamBenchmarks>
+               typeof<FiberBenchmarks>
+               typeof<NewStreamBenchmarks> |]
+        )
         .Run(args)
     |> ignore
 

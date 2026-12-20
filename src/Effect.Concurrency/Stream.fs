@@ -505,6 +505,61 @@ module Stream =
                     return wantsMore
                 }))
 
+    // ── Schedules ───────────────────────────────────────────────
+
+    /// Runs the stream again as long as decide gives an input the schedule continues for,
+    /// waiting for the schedule's delay first. Never again once the consumer has stopped.
+    let private rerun (schedule: Schedule<'X>) (decide: Result<unit, 'E> -> 'X voption) (Stream run) : Stream<'R, 'E, 'A> =
+        Stream(fun r ct emit ->
+            task {
+                let stopped = ref false
+
+                let watched a =
+                    task {
+                        let! wantsMore = emit a
+                        if not wantsMore then stopped.Value <- true
+                        return wantsMore
+                    }
+
+                let mutable attempt = 0
+                let mutable result = Ok()
+                let mutable go = true
+
+                while go do
+                    let! res = run r ct watched
+                    result <- res
+
+                    match decide res with
+                    | ValueSome x when not stopped.Value ->
+                        match schedule.Step x attempt with
+                        | Done -> go <- false
+                        | Continue delay ->
+                            ct.ThrowIfCancellationRequested()
+
+                            // Task.Delay rounds a delay under 1 ms down to no delay at all.
+                            if delay >= TimeSpan.FromMilliseconds 1.0 then
+                                do! Clock.current().Sleep(min delay Schedule.longestDelay, ct)
+                            elif attempt % YieldEvery = YieldEvery - 1 then
+                                do! Task.Yield()
+
+                            attempt <- attempt + 1
+                    | _ -> go <- false
+
+                return result
+            })
+
+    /// Runs the stream again from the start after each typed error, as long as the schedule
+    /// continues: the items emitted before the error are emitted again. A defect, the caller's
+    /// cancellation or a consumer that stopped ends it for good.
+    let retry (schedule: Schedule<'E>) (stream: Stream<'R, 'E, 'A>) : Stream<'R, 'E, 'A> =
+        rerun schedule (function Error e -> ValueSome e | Ok() -> ValueNone) stream
+
+    /// Runs the stream again from the start each time it ends successfully, as long as the
+    /// schedule continues (it is asked after every run). Stops at the first error, and once the
+    /// consumer has stopped.
+    let repeat (schedule: Schedule<unit>) (stream: Stream<'R, 'E, 'A>) : Stream<'R, 'E, 'A> =
+        rerun schedule (function Ok() -> ValueSome() | Error _ -> ValueNone) stream
+
     // ── Consumers (run the stream) ──────────────────────────────
 
     let runCollect (Stream run) : Effect<'R, 'E, 'A list> =
@@ -674,110 +729,154 @@ module Stream =
 
     // ── Merge ───────────────────────────────────────────────────
 
-    /// Runs every stream at the same time, emitting their items as they come, one at a time.
-    /// The first stream to fail (typed error or defect) cancels the others and ends the merge
-    /// with its failure. A defect is never hidden: the defects of streams that end after it (a
-    /// cleanup that died, say) come with it, in an AggregateException, and win over a typed
-    /// error that came first. When the consumer
-    /// stops, all of them are cancelled, and a typed error that comes after that is ignored (as
-    /// with take), though a defect never is. Every stream has ended before mergeAll returns.
-    /// Items are handed to the consumer one at a time, so a consumer that waits, while handling an
-    /// item, for something another merged stream only produces after emitting, deadlocks.
+    /// Runs f for each item of the upstream and the streams it returns at the same time, up to
+    /// maxParallel of them at once (the upstream waits for a free slot), emitting their items as
+    /// they come, one at a time. The first failure (typed error or defect), of the upstream, of
+    /// f or of a stream, cancels everything else and ends flatMapPar with it. A defect is never
+    /// hidden: the defects of streams that end after it (a cleanup that died, say) come with it,
+    /// in an AggregateException, and win over a typed error that came first. When the consumer
+    /// stops, everything is cancelled, and a typed error that comes after that is ignored (as
+    /// with take), though a defect never is. The upstream and every stream started have ended
+    /// before flatMapPar returns. Items are handed to the consumer one at a time, so a consumer
+    /// that waits, while handling an item, for something another stream only produces after
+    /// emitting, deadlocks.
+    let flatMapPar (maxParallel: int) (f: 'A -> Stream<'R, 'E, 'B>) (Stream upstream) : Stream<'R, 'E, 'B> =
+        Stream(fun r ct emit ->
+            task {
+                if maxParallel < 1 then
+                    raise (ArgumentOutOfRangeException(nameof maxParallel, maxParallel, "At least one stream must run at a time."))
+
+                // Already cancelled: start nothing.
+                ct.ThrowIfCancellationRequested()
+                use gate = new SemaphoreSlim(1, 1)
+                use slots = new SemaphoreSlim(maxParallel, maxParallel)
+                use cts = LinkedSource.Create ct
+                let stopped = ref false
+                // Set when the consumer wants no more items.
+                let consumerStopped = ref false
+                let failureLock = obj ()
+                let failure: Choice<Result<unit, 'E>, exn> voption ref = ref ValueNone
+                // Defects after the first failure: cleanups that died while being cancelled
+                // because of it, say. Never hidden.
+                let laterDefects = ResizeArray<exn>()
+
+                let safeEmit b =
+                    task {
+                        do! gate.WaitAsync(cts.Token)
+
+                        try
+                            if Volatile.Read(&stopped.contents) then
+                                return false
+                            else
+                                let! wantsMore =
+                                    task {
+                                        try
+                                            return! emit b
+                                        with ex ->
+                                            // The consumer died: no stream may call it again.
+                                            Volatile.Write(&stopped.contents, true)
+                                            return rethrow ex
+                                    }
+
+                                if not wantsMore then
+                                    // The consumer is done: stop everything.
+                                    Volatile.Write(&consumerStopped.contents, true)
+                                    Volatile.Write(&stopped.contents, true)
+                                    cts.Cancel()
+
+                                return wantsMore
+                        finally
+                            gate.Release() |> ignore
+                    }
+
+                // Records an outcome if it is the first failure.
+                let record (outcome: Choice<Result<unit, 'E>, exn>) =
+                    let isFailure =
+                        match outcome with
+                        | Choice1Of2(Ok()) -> false
+                        | Choice1Of2(Error _) -> not (Volatile.Read(&consumerStopped.contents))
+                        // Ended with the cancellation we asked for (or the caller's): not a failure.
+                        | Choice2Of2 ex -> not (ex :? OperationCanceledException && cts.IsCancellationRequested)
+
+                    if isFailure then
+                        let first =
+                            lock failureLock (fun () ->
+                                if failure.Value.IsNone then
+                                    failure.Value <- ValueSome outcome
+                                    true
+                                else
+                                    false)
+
+                        if first then
+                            Volatile.Write(&stopped.contents, true)
+                            cts.Cancel()
+                        else
+                            match outcome with
+                            | Choice2Of2 ex -> lock failureLock (fun () -> laterDefects.Add ex)
+                            | _ -> ()
+
+                // Only the upstream adds to it, one item at a time; read once the upstream has ended.
+                let running = ResizeArray<Task>()
+
+                let! upstreamOutcome =
+                    attempt (fun () ->
+                        upstream r cts.Token (fun a ->
+                            task {
+                                if Volatile.Read(&stopped.contents) then
+                                    return false
+                                else
+                                    do! slots.WaitAsync(cts.Token)
+
+                                    running.Add(
+                                        task {
+                                            try
+                                                let! outcome =
+                                                    attempt (fun () ->
+                                                        Task.Run<Result<unit, 'E>>(fun () ->
+                                                            let (Stream run) = f a
+                                                            run r cts.Token safeEmit))
+
+                                                record outcome
+                                            finally
+                                                slots.Release() |> ignore
+                                        }
+                                    )
+
+                                    return not (Volatile.Read(&stopped.contents))
+                            }))
+
+                record upstreamOutcome
+                let! _ = Task.WhenAll(running)
+
+                // A defect is never hidden, not even by a typed error that came first or by the
+                // caller's cancellation.
+                let later = List.ofSeq laterDefects
+
+                match failure.Value with
+                | ValueSome(Choice2Of2 ex) -> return rethrowAll ex later
+                | _ when not later.IsEmpty -> return rethrowAll later.Head later.Tail
+                | other ->
+                    ct.ThrowIfCancellationRequested()
+
+                    match other with
+                    | ValueSome(Choice1Of2 result) -> return result
+                    | _ -> return Ok()
+            })
+
+    /// Runs every stream at the same time, emitting their items as they come, one at a time:
+    /// flatMapPar over the streams, all at once. The first stream to fail (typed error or
+    /// defect) cancels the others and ends the merge with its failure. A defect is never hidden:
+    /// the defects of streams that end after it (a cleanup that died, say) come with it, in an
+    /// AggregateException, and win over a typed error that came first. When the consumer stops,
+    /// all of them are cancelled, and a typed error that comes after that is ignored (as with
+    /// take), though a defect never is. Every stream has ended before mergeAll returns. Items are
+    /// handed to the consumer one at a time, so a consumer that waits, while handling an item,
+    /// for something another merged stream only produces after emitting, deadlocks.
     let mergeAll (streams: Stream<'R, 'E, 'A> list) : Stream<'R, 'E, 'A> =
         match streams with
         | [] -> empty
         | [ s ] -> s
-        | _ ->
-            Stream(fun r ct emit ->
-                task {
-                    // Already cancelled: start nothing.
-                    ct.ThrowIfCancellationRequested()
-                    use gate = new SemaphoreSlim(1, 1)
-                    use cts = LinkedSource.Create ct
-                    let stopped = ref false
-                    // Set when the consumer wants no more items.
-                    let consumerStopped = ref false
-                    let failureLock = obj ()
-                    let failure: Choice<Result<unit, 'E>, exn> voption ref = ref ValueNone
-                    // Defects of streams after the first failure: cleanups that died while
-                    // being cancelled because of it, say. Never hidden.
-                    let laterDefects = ResizeArray<exn>()
-
-                    let safeEmit a =
-                        task {
-                            do! gate.WaitAsync(cts.Token)
-
-                            try
-                                if Volatile.Read(&stopped.contents) then
-                                    return false
-                                else
-                                    let! wantsMore =
-                                        task {
-                                            try
-                                                return! emit a
-                                            with ex ->
-                                                // The consumer died: no other stream may call it again.
-                                                Volatile.Write(&stopped.contents, true)
-                                                return rethrow ex
-                                        }
-
-                                    if not wantsMore then
-                                        // The consumer is done: stop every stream.
-                                        Volatile.Write(&consumerStopped.contents, true)
-                                        Volatile.Write(&stopped.contents, true)
-                                        cts.Cancel()
-
-                                    return wantsMore
-                            finally
-                                gate.Release() |> ignore
-                        }
-
-                    // Runs one stream and records it if it is the first to fail.
-                    let runOne (Stream run) : Task<unit> =
-                        task {
-                            let! outcome = attempt (fun () -> Task.Run<Result<unit, 'E>>(fun () -> run r cts.Token safeEmit))
-
-                            let isFailure =
-                                match outcome with
-                                | Choice1Of2(Ok()) -> false
-                                | Choice1Of2(Error _) -> not (Volatile.Read(&consumerStopped.contents))
-                                // A stream we cancelled ourselves ends with OperationCanceledException: not a failure.
-                                | Choice2Of2 ex -> not (ex :? OperationCanceledException && cts.IsCancellationRequested)
-
-                            if isFailure then
-                                let first =
-                                    lock failureLock (fun () ->
-                                        if failure.Value.IsNone then
-                                            failure.Value <- ValueSome outcome
-                                            true
-                                        else
-                                            false)
-
-                                if first then
-                                    Volatile.Write(&stopped.contents, true)
-                                    cts.Cancel()
-                                else
-                                    match outcome with
-                                    | Choice2Of2 ex -> lock failureLock (fun () -> laterDefects.Add ex)
-                                    | _ -> ()
-                        }
-
-                    let! _ = Task.WhenAll(streams |> List.map runOne)
-
-                    // A defect is never hidden, not even by a typed error that came first or by the
-                    // caller's cancellation.
-                    let later = List.ofSeq laterDefects
-
-                    match failure.Value with
-                    | ValueSome(Choice2Of2 ex) -> return rethrowAll ex later
-                    | _ when not later.IsEmpty -> return rethrowAll later.Head later.Tail
-                    | other ->
-                        ct.ThrowIfCancellationRequested()
-
-                        match other with
-                        | ValueSome(Choice1Of2 result) -> return result
-                        | _ -> return Ok()
-                })
+        | _ -> fromList streams |> flatMapPar streams.Length id
 
     /// Runs both streams at the same time; see mergeAll.
     let merge (s1: Stream<'R, 'E, 'A>) (s2: Stream<'R, 'E, 'A>) : Stream<'R, 'E, 'A> = mergeAll [ s1; s2 ]
@@ -821,6 +920,23 @@ module Stream =
         match outcome with
         | Choice1Of2 result -> result
         | Choice2Of2 ex -> rethrow ex
+
+    /// How a stream reading a producer ends, once its own loop is over: consumed is how that
+    /// loop ended (the consumer died, or the caller cancelled), stoppedEarly whether the consumer
+    /// stopped, outcome the producer's. The producer must have been cancelled first when
+    /// stoppedEarly or consumed failed.
+    let private endOfReader (stoppedEarly: bool) (consumed: Choice<unit, exn>) (outcome: Choice<Result<unit, 'E>, exn>) : Result<unit, 'E> =
+        match consumed, outcome with
+        // The consumer died, or the caller cancelled, while the upstream died too (its
+        // cleanup, say): that defect is never hidden.
+        | Choice2Of2 ex, Choice2Of2 upstreamEx when isDefect upstreamEx ->
+            if isDefect ex then rethrowAll ex [ upstreamEx ] else rethrow upstreamEx
+        | Choice2Of2 ex, _ -> rethrow ex
+        // After an early stop, the upstream's typed error doesn't matter (as with take), but a
+        // defect is never hidden; the cancellation we asked for is not one.
+        | Choice1Of2(), Choice2Of2 ex when stoppedEarly && not (ex :? OperationCanceledException) -> rethrow ex
+        | Choice1Of2(), _ when stoppedEarly -> Ok()
+        | Choice1Of2(), _ -> outcomeOf outcome
 
     /// Lets the upstream run ahead of the consumer by up to capacity items, on the thread pool:
     /// a slow consumer no longer slows the producer down until the buffer is full. The items
@@ -871,19 +987,230 @@ module Stream =
                     cts.Cancel()
 
                 let! outcome = producer
-
-                match consumed, outcome with
-                // The consumer died, or the caller cancelled, while the upstream died too (its
-                // cleanup, say): that defect is never hidden.
-                | Choice2Of2 ex, Choice2Of2 upstreamEx when isDefect upstreamEx ->
-                    if isDefect ex then return rethrowAll ex [ upstreamEx ] else return rethrow upstreamEx
-                | Choice2Of2 ex, _ -> return rethrow ex
-                // After an early stop, the upstream's typed error doesn't matter (as with take),
-                // but a defect is never hidden; the cancellation we asked for is not one.
-                | Choice1Of2(), Choice2Of2 ex when stoppedEarly && not (ex :? OperationCanceledException) -> return rethrow ex
-                | Choice1Of2(), _ when stoppedEarly -> return Ok()
-                | Choice1Of2(), _ -> return outcomeOf outcome
+                return endOfReader stoppedEarly consumed outcome
             })
+
+    /// A timer on the current clock (see Clock) that can be dropped before it fires.
+    type private Timer(delay: TimeSpan) =
+        let cts = new CancellationTokenSource()
+        let fired = Clock.current().Sleep(delay, cts.Token)
+        member _.Fired: Task = fired
+        member _.HasFired = fired.IsCompletedSuccessfully
+
+        interface IDisposable with
+            member _.Dispose() =
+                cts.Cancel()
+                cts.Dispose()
+
+    /// Reads the producer's items as they come, with a timer the handler may start: calls
+    /// onItems with every item available at once, and onTimer when the timer fires first. Both
+    /// return false to stop (the consumer wants no more). Returns whether it stopped early;
+    /// onEnd runs when the upstream is over, whatever its outcome, and returns false too when
+    /// the consumer stopped then.
+    let private readWithTimer
+        (reader: ChannelReader<'A>)
+        (ct: CancellationToken)
+        (timer: unit -> Timer option)
+        (onItems: 'A list -> Task<bool>)
+        (onTimer: unit -> Task<bool>)
+        (onEnd: unit -> Task<bool>)
+        : Task<bool> =
+        task {
+            let mutable go = true
+            let mutable stoppedEarly = false
+            let mutable waiting: Task<bool> = null
+
+            while go do
+                if isNull waiting then
+                    waiting <- reader.WaitToReadAsync(ct).AsTask()
+
+                match timer () with
+                | Some t when not waiting.IsCompleted ->
+                    let! _ = Task.WhenAny(waiting, t.Fired)
+                    ()
+                | _ -> ()
+
+                match timer () with
+                | Some t when t.HasFired && not waiting.IsCompleted ->
+                    let! wantsMore = onTimer ()
+
+                    if not wantsMore then
+                        stoppedEarly <- true
+                        go <- false
+                | _ ->
+                    let! available = waiting
+                    waiting <- null
+
+                    if not available then
+                        let! wantsMore = onEnd ()
+                        stoppedEarly <- not wantsMore
+                        go <- false
+                    else
+                        let items = ResizeArray<'A>()
+                        let mutable reading = true
+
+                        while reading do
+                            match reader.TryRead() with
+                            | true, item -> items.Add item
+                            | false, _ -> reading <- false
+
+                        if items.Count > 0 then
+                            let! wantsMore = onItems (List.ofSeq items)
+
+                            if not wantsMore then
+                                stoppedEarly <- true
+                                go <- false
+
+            return stoppedEarly
+        }
+
+    /// Runs a producer of the stream and reads it with readWithTimer, then ends as buffer does.
+    let private withTimer
+        (stream: Stream<'R, 'E, 'A>)
+        (capacity: int)
+        (body: ChannelReader<'A> -> CancellationToken -> Task<bool>)
+        : Stream<'R, 'E, 'B> =
+        Stream(fun r ct _ ->
+            task {
+                ct.ThrowIfCancellationRequested()
+                use cts = LinkedSource.Create ct
+                let reader, producer = startProducer stream r cts.Token capacity
+                let mutable stoppedEarly = false
+
+                let! consumed =
+                    attempt (fun () ->
+                        task {
+                            let! stopped = body reader ct
+                            stoppedEarly <- stopped
+                        })
+
+                if stoppedEarly || consumed.IsChoice2Of2 then
+                    cts.Cancel()
+
+                let! outcome = producer
+                return endOfReader stoppedEarly consumed outcome
+            })
+
+    let private checkWait (name: string) (wait: TimeSpan) =
+        if wait <= TimeSpan.Zero && wait <> Timeout.InfiniteTimeSpan || wait > Schedule.longestDelay then
+            raise (ArgumentOutOfRangeException(name, wait, "Expected a positive duration (at most Schedule.longestDelay), or Timeout.InfiniteTimeSpan."))
+
+    /// Groups the items into lists of size items, emitting a list early once within has passed
+    /// (on the current clock, see Clock) since its first item: a slow upstream still sees its
+    /// items go out in time. The upstream runs ahead on the thread pool, by up to size items.
+    /// The last, partial list is emitted when the upstream ends, before its failure if it failed.
+    /// When the consumer stops, the upstream is cancelled and awaited. Timeout.InfiniteTimeSpan
+    /// as within groups by size only, as grouped does, except for the list before a failure.
+    let groupedWithin (size: int) (within: TimeSpan) (stream: Stream<'R, 'E, 'A>) : Stream<'R, 'E, 'A list> =
+        Stream(fun r ct emit ->
+            if size < 1 then
+                raise (ArgumentOutOfRangeException(nameof size, size, "A group needs a size of at least 1."))
+
+            checkWait (nameof within) within
+
+            let (Stream run) =
+                withTimer stream size (fun reader ct ->
+                    task {
+                        let chunk = ResizeArray<'A>(size)
+                        let mutable timer: Timer option = None
+
+                        let dropTimer () =
+                            timer |> Option.iter (fun t -> (t :> IDisposable).Dispose())
+                            timer <- None
+
+                        let flush () =
+                            task {
+                                dropTimer ()
+
+                                if chunk.Count = 0 then
+                                    return true
+                                else
+                                    let items = List.ofSeq chunk
+                                    chunk.Clear()
+                                    return! emit items
+                            }
+
+                        try
+                            return!
+                                readWithTimer
+                                    reader
+                                    ct
+                                    (fun () -> timer)
+                                    (fun items ->
+                                        task {
+                                            let mutable wantsMore = true
+
+                                            for item in items do
+                                                if wantsMore then
+                                                    chunk.Add item
+
+                                                    if chunk.Count = 1 && within <> Timeout.InfiniteTimeSpan then
+                                                        timer <- Some(new Timer(within))
+
+                                                    if chunk.Count = size then
+                                                        let! more = flush ()
+                                                        wantsMore <- more
+
+                                            return wantsMore
+                                        })
+                                    flush
+                                    flush
+                        finally
+                            dropTimer ()
+                    })
+
+            run r ct emit)
+
+    /// Emits an item only once quiet has passed (on the current clock, see Clock) with no newer
+    /// item; a burst of items gives its last one. The pending item is emitted at once when the
+    /// upstream ends, before its failure if it failed. The upstream runs ahead on the thread
+    /// pool. When the consumer stops, the upstream is cancelled and awaited.
+    let debounce (quiet: TimeSpan) (stream: Stream<'R, 'E, 'A>) : Stream<'R, 'E, 'A> =
+        Stream(fun r ct emit ->
+            checkWait (nameof quiet) quiet
+
+            let (Stream run) =
+                withTimer stream 1 (fun reader ct ->
+                    task {
+                        let mutable pending: 'A voption = ValueNone
+                        let mutable timer: Timer option = None
+
+                        let dropTimer () =
+                            timer |> Option.iter (fun t -> (t :> IDisposable).Dispose())
+                            timer <- None
+
+                        let emitPending () =
+                            task {
+                                dropTimer ()
+
+                                match pending with
+                                | ValueSome a ->
+                                    pending <- ValueNone
+                                    return! emit a
+                                | ValueNone -> return true
+                            }
+
+                        try
+                            return!
+                                readWithTimer
+                                    reader
+                                    ct
+                                    (fun () -> timer)
+                                    (fun items ->
+                                        dropTimer ()
+                                        pending <- ValueSome(List.last items)
+
+                                        if quiet <> Timeout.InfiniteTimeSpan then
+                                            timer <- Some(new Timer(quiet))
+
+                                        more)
+                                    emitPending
+                                    emitPending
+                        finally
+                            dropTimer ()
+                    })
+
+            run r ct emit)
 
     /// Pairs the items of two streams, run at the same time, and combines each pair with f.
     /// Ends as soon as either stream ends; the other is cancelled and awaited, and its unpaired
