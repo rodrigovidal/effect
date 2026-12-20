@@ -273,6 +273,17 @@ let ticks =
     priceFeed
     |> Stream.retry (Schedule.exponentialN (TimeSpan.FromMilliseconds 100.0) 5)
 
+// Fan out one stream to several consumers; each branch has its own buffer of 64 and
+// the upstream goes at the pace of the slowest branch. Run every branch, at the same time.
+let program =
+    Effect.scoped (fun scope -> effect {
+        let! valid, invalid = orders |> Stream.partition isValid 64 scope
+        return!
+            EffectConcurrency.zipPar
+                (valid |> Stream.runForEachEffect fulfil)
+                (invalid |> Stream.runForEachEffect reject)
+    })
+
 // Timeout
 let withTimeout =
     slowOperation ()
@@ -421,7 +432,7 @@ Delays are capped at `Schedule.longestDelay` (about 49 days, the most `Task.Dela
 | `Queue` | `bounded`, `unbounded`, `put`, `take`, `offer`, `poll`, `size`, `isEmpty`, `isFull` |
 | `Semaphore` | `make`, `withPermit`, `withPermits`, `available` (waiters served in order) |
 | `Hub` | `bounded`, `unbounded`, `publish`, `subscribe` (scoped), `subscriberCount`; `Subscription.take`, `Subscription.poll` |
-| `Stream` | Sources: `empty`, `succeed`, `fail`, `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `repeatEffectN`, `fromQueue`, `fromHub`, `acquireRelease`. Transforms: `map`, `mapEffect`, `filter`, `filterEffect`, `choose`, `tap`, `scan`, `flatMap`, `concat`, `take`, `drop`, `takeWhile`, `dropWhile`, `takeUntil`, `distinctUntilChanged`, `zipWithIndex`, `grouped`, `mapError`, `catchAll`, `ensuring`, `retry`, `repeat`. Concurrent and timed: `mapEffectPar`, `flatMapPar`, `merge`, `mergeAll`, `zip`, `zipWith`, `buffer`, `throttle`, `groupedWithin`, `debounce`. Running: `runCollect`, `runForEach`, `runForEachEffect`, `runFold`, `runDrain`, `runCount`, `runHead`, `runLast`, `toQueue` |
+| `Stream` | Sources: `empty`, `succeed`, `fail`, `fromList`, `fromSeq`, `fromEffect`, `range`, `unfold`, `repeatEffect`, `repeatEffectN`, `fromQueue`, `fromHub`, `acquireRelease`. Transforms: `map`, `mapEffect`, `filter`, `filterEffect`, `choose`, `tap`, `scan`, `flatMap`, `concat`, `take`, `drop`, `takeWhile`, `dropWhile`, `takeUntil`, `distinctUntilChanged`, `zipWithIndex`, `grouped`, `mapError`, `catchAll`, `ensuring`, `retry`, `repeat`. Concurrent and timed: `mapEffectPar`, `flatMapPar`, `merge`, `mergeAll`, `zip`, `zipWith`, `buffer`, `throttle`, `groupedWithin`, `debounce`. Fan-out (scoped): `broadcast`, `partition`. Running: `runCollect`, `runForEach`, `runForEachEffect`, `runFold`, `runDrain`, `runCount`, `runHead`, `runLast`, `toQueue` |
 | `TestClock` | An `IClock` for `Clock.withClock`: `Advance`, `AdvanceByMillis`, `Set` (only forward; concurrent calls add up), `Now`, `PendingSleepCount`, `WaitForSleepers`, and `Sleep`/`SleepTimeSpan` to sleep on it directly |
 | Combinators | `zipPar` (the first failure cancels the other), `forEachPar` / `collectAllPar` (bounded parallelism), `raceAll` (first success), `raceFirst` (first result), `timeout`, `supervised` (children are cancelled and awaited when the parent ends) |
 
