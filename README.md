@@ -21,6 +21,58 @@ An `Effect<'R, 'E, 'A>` is a lazy description of a program that:
 
 Effects are composed with computation expressions, chained with combinators, and executed at the edge of your application.
 
+## Why Effect?
+
+Real services do more than return values. They retry flaky calls, give up after a deadline, run work in parallel, release connections, and need tests that don't sleep. With plain `Task`, every one of those is hand-written plumbing:
+
+```fsharp
+// Fetch an order (retry transient failures, with backoff), save it, all within 5 seconds
+let syncOrder (id: int) (ct: CancellationToken) : Task<Result<unit, OrderError>> =
+    task {
+        use cts = CancellationTokenSource.CreateLinkedTokenSource ct
+        cts.CancelAfter(TimeSpan.FromSeconds 5.0)   // on timeout this throws: not a Result
+        let mutable result = Error (Transient "not tried")
+        let mutable attempt = 0
+        while attempt < 4 && (match result with Error (Transient _) -> true | _ -> false) do
+            if attempt > 0 then do! Task.Delay(100 * pown 2 attempt, cts.Token)   // tests wait for real
+            let! r = fetchOrder id cts.Token
+            result <- r
+            attempt <- attempt + 1
+        match result with
+        | Ok order -> return! saveOrder order cts.Token
+        | Error e -> return Error e
+    }
+```
+
+With Effect, each concern is a combinator, and the token, the environment and the clock are passed for you:
+
+```fsharp
+let syncOrder (id: int) =
+    effect {
+        let! order =
+            fetchOrder id
+            |> EffectSchedule.retry (
+                Schedule.exponentialN (TimeSpan.FromMilliseconds 200.0) 3 |> Schedule.whileInput isTransient)
+        do! saveOrder order
+    }
+    |> EffectConcurrency.timeout (TimeSpan.FromSeconds 5.0)   // Ok None when it took too long
+```
+
+What you get:
+
+- **Errors you can see in the type.** `Effect<'R, 'E, 'A>` says what it fails with, and the compiler checks you handle it. Bugs (exceptions) and cancellation stay on separate channels, so a `catchAll` never swallows a `NullReferenceException`.
+- **Effects are values.** Nothing runs until `Effect.run`, so the same effect can be retried, repeated, raced, timed out or run in parallel, which a started `Task` can't be.
+- **Cancellation that just works.** The token flows everywhere. A timeout, a lost race or a cancelled parent stops the work underneath, and forked fibers are interrupted with their parent instead of leaking.
+- **Resources that are always released.** `acquireRelease` and scopes release in reverse order, whether the effect succeeded, failed, died or was cancelled.
+- **Dependencies without a container.** The `'R` environment and `Layer`s wire services at the edge, and the compiler checks every effect gets the services it needs.
+- **Tests that control time.** Sleeps, schedules, timeouts and time-based stream operators run on `Clock.current()`. With `TestClock`, a test of a retry with a minute of backoff runs in milliseconds.
+- **Concurrency building blocks:** fibers, `Ref`, `Deferred`, `Queue`, `Semaphore`, `Hub` and push-based `Stream`s with backpressure.
+- **Checked against its documentation.** A contract suite runs every combinator over every mix of success, failure, exception and hang, and runs thousands of random programs. Microsoft's Coyote explores the thread interleavings of the concurrent operators.
+
+It's built on `Task`, so it calls and is called by ordinary .NET code: `Effect.fromTask`, `Effect.fromTaskResult` and `Effect.tryCatchTask` wrap existing code, and `Effect.run` returns a `Task`.
+
+How does it compare with FsToolkit.ErrorHandling, LanguageExt, Polly or Rx, and when should you use those instead? See [docs/comparison.md](docs/comparison.md).
+
 ## Packages
 
 Install only what you need:
