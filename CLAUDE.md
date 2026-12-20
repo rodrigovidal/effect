@@ -86,7 +86,7 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 ## CI/CD
 
 - **ci.yml**: Builds, tests, generates coverage, packs on push/PR to main
-- **publish.yml**: Triggered by `v*` tags. Packs with tag version, pushes to NuGet, creates GitHub release. Requires `NUGET_API_KEY` secret.
+- **publish.yml**: Triggered by `v*` tags (or run by hand with a tag, to retry a failed publish). Packs with the tag version, pushes to NuGet with trusted publishing (OIDC through `NuGet/login`, in the `release` environment, whose `NUGET_USER` secret is the nuget.org profile name; no API key), and creates a GitHub release.
 
 Tag to publish: `git tag v0.1.0-alpha.3 && git push origin v0.1.0-alpha.3`
 
