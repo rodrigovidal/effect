@@ -297,11 +297,16 @@ let ``mergeAll with empty list produces empty stream`` () =
 [<Fact>]
 let ``merge with delayed streams interleaves correctly`` () =
     task {
+        // Virtual time: advancing wakes the sleepers in time order, each resuming before the
+        // clock moves on, so the interleaving doesn't depend on how loaded the machine is.
+        let clock = TestClock()
+        let sleep (ms: float) ct = (clock :> IClock).Sleep(TimeSpan.FromMilliseconds ms, ct)
+
         let s1: Stream<unit, ClockError, string> =
             Stream(fun _ ct emit ->
                 task {
                     let! _ = emit "a1"
-                    do! Task.Delay(50, ct)
+                    do! sleep 50.0 ct
                     let! _ = emit "a2"
                     return (Ok(): Result<unit, ClockError>)
                 })
@@ -309,17 +314,22 @@ let ``merge with delayed streams interleaves correctly`` () =
         let s2: Stream<unit, ClockError, string> =
             Stream(fun _ ct emit ->
                 task {
-                    do! Task.Delay(25, ct)
+                    do! sleep 25.0 ct
                     let! _ = emit "b1"
-                    do! Task.Delay(50, ct)
+                    do! sleep 50.0 ct
                     let! _ = emit "b2"
                     return (Ok(): Result<unit, ClockError>)
                 })
 
-        let! result =
+        let running =
             Stream.merge s1 s2
             |> Stream.runCollect
             |> Effect.run ()
+
+        let! sleeping = clock.WaitForSleepers(2)
+        Assert.True(sleeping)
+        clock.AdvanceByMillis 100
+        let! result = running
 
         match result with
         | Ok items ->
