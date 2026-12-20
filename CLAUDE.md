@@ -111,6 +111,8 @@ let ``description of behavior`` () =
 
 Streams have no exact model (zip pairs and merge interleavings would make one unwieldy): `StreamPrograms.fs` builds random nested streams (buffer, zip, merge, mapEffectPar, flatMapPar, groupedWithin, debounce, retry, repeat, catchAll, ensuring, take, concat) with consumers that read everything, stop after k items or die on item k, and checks invariants instead: no defect is hidden (every probe that died, and a dying consumer, is in the final defect), nothing is still running after the run, a finalizer runs once if its stream started anything, the consumer is never called after it stopped or died, the run ends (on its own when a failure should stop a stream that hangs, or once the consumer stopped or died), a typed error comes from a probe that failed, and a stream whose order is fixed (sources, buffer, take, concat, ensuring) delivers exactly the items its model predicts. When adding a stream operator, add it to `SProg` and to the matrix in `StreamContractTests.fs`.
 
+`tests/Effect.Coyote.Tests` (not in Effect.sln; a CI job of its own) runs concurrency tests and the contract suite's random programs under Coyote, which explores the thread interleavings. It uses a patched Coyote from `coyote-packages/` until Microsoft releases the fixes; see its README.md.
+
 `tests/Effect.Tests/TypeInferenceTests.fs` holds unannotated `effect { }` shapes: if a builder change breaks inference, the build fails there.
 
 Interfaces are mocked inline with F# object expressions. Platform services have built-in test doubles (`Console.testConsole()`, `Http.fromHttpClient` with mock handler).

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "isRoot": true,
+  "tools": {
+    "microsoft.coyote.cli": {
+      "version": "1.8.0-effect.1",
+      "commands": [
+        "coyote"
+      ],
+      "rollForward": false
+    }
+  }
+}

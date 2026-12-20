@@ -1,0 +1,64 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <!-- Coyote 1.8.0 with five fixes Microsoft hasn't released yet: the packages in
+         coyote-packages (see README.md). Also the version in .config/dotnet-tools.json. -->
+    <CoyoteVersion>1.8.0-effect.1</CoyoteVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="CoyoteHarness.fs" />
+    <Compile Include="ReproTests.fs" />
+    <Compile Include="SmokeTests.fs" />
+    <Compile Include="ConcurrencyTests.fs" />
+    <Compile Include="CombinatorTests.fs" />
+    <Compile Include="CancellationTests.fs" />
+    <Compile Include="TestClockTests.fs" />
+    <Compile Include="NewOperatorTests.fs" />
+    <Compile Include="ContractTests.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Coyote.Core" Version="$(CoyoteVersion)" />
+    <PackageReference Include="Microsoft.Coyote.Test" Version="$(CoyoteVersion)" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Effect\Effect.fsproj" />
+    <ProjectReference Include="..\..\src\Effect.Concurrency\Effect.Concurrency.fsproj" />
+    <ProjectReference Include="..\Effect.Contract.Tests\Effect.Contract.Tests.fsproj" />
+  </ItemGroup>
+
+  <!-- Coyote takes control of scheduling only in rewritten assemblies: rewrite the library and
+       the tests in the output folder after every build. -->
+  <!-- -p:CoyoteBin=<a Coyote checkout>/bin/net10.0 tests against a local Coyote build. -->
+  <PropertyGroup>
+    <CoyoteRewriter Condition="'$(CoyoteBin)' == ''">dotnet tool run coyote</CoyoteRewriter>
+    <CoyoteRewriter Condition="'$(CoyoteBin)' != ''">dotnet $(CoyoteBin)/coyote.dll</CoyoteRewriter>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(CoyoteBin)' != ''">
+    <PackageReference Remove="Microsoft.Coyote.Core" />
+    <PackageReference Remove="Microsoft.Coyote.Test" />
+    <Reference Include="$(CoyoteBin)/Microsoft.Coyote.dll" />
+    <Reference Include="$(CoyoteBin)/Microsoft.Coyote.Test.dll" />
+    <Reference Include="$(CoyoteBin)/Microsoft.Coyote.Actors.dll" />
+  </ItemGroup>
+
+  <Target Name="CoyoteRewrite" AfterTargets="Build">
+    <Exec Condition="'$(CoyoteBin)' == ''" Command="dotnet tool restore" WorkingDirectory="$(MSBuildProjectDirectory)" />
+    <Exec Command="$(CoyoteRewriter) rewrite rewrite.coyote.json" WorkingDirectory="$(OutDir)" />
+  </Target>
+
+  <ItemGroup>
+    <None Include="rewrite.coyote.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Coyote explorations share process-wide state: test classes must not run in parallel. -->
+    <None Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

@@ -42,3 +42,22 @@ jobs:
         with:
           name: nupkgs
           path: ./nupkgs/*.nupkg
+
+  # Concurrency tests under Coyote (tests/Effect.Coyote.Tests/README.md), apart from the main job.
+  coyote:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # Debug: rewriting the Release build fails on F# task code inlined into a closure
+      # (InvalidProgramException), a Coyote issue not reported yet.
+      - name: Coyote tests
+        run: dotnet test tests/Effect.Coyote.Tests
+        env:
+          COYOTE_CLI_TELEMETRY_OPTOUT: 1

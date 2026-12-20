@@ -33,4 +33,9 @@
     <ProjectReference Include="..\Effect\Effect.fsproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The Coyote tests wait until every linked source is released before an exploration ends. -->
+    <InternalsVisibleTo Include="Effect.Coyote.Tests" />
+  </ItemGroup>
+
 </Project>
