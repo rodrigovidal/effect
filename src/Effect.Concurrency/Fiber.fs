@@ -246,14 +246,27 @@ module EffectConcurrency =
         Effect(fun r ct ->
             task {
                 use cts = LinkedSource.Create ct
-                let task1 = TaskHelper.runAsync (fun () -> f1 r cts.Token) CancellationToken.None
+                // The second effect goes to the thread pool first; the first then runs here, so two
+                // blocking effects still run in parallel, with one hop instead of two.
                 let task2 = TaskHelper.runAsync (fun () -> f2 r cts.Token) CancellationToken.None
+
+                let task1 =
+                    try
+                        f1 r cts.Token
+                    with ex ->
+                        Task.FromException<Result<'A, 'E>> ex
 
                 let failed (t: Task<Result<'T, 'E>>) =
                     not t.IsCompletedSuccessfully || Result.isError t.Result
 
-                let! first = Task.WhenAny(task1 :> Task, task2 :> Task)
-                let firstIs1 = obj.ReferenceEquals(first, task1)
+                let! firstIs1 =
+                    if task1.IsCompleted then
+                        Task.FromResult true
+                    else
+                        task {
+                            let! first = Task.WhenAny(task1 :> Task, task2 :> Task)
+                            return obj.ReferenceEquals(first, task1)
+                        }
 
                 if (firstIs1 && failed task1) || (not firstIs1 && failed task2) then
                     // Stop the other one and wait for it, whatever its outcome, then report the failure.
