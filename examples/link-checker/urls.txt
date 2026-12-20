@@ -1,0 +1,13 @@
+# One URL per line; blank lines and lines starting with # are skipped.
+# Offline (the default), the hosts below are simulated by FakeWeb.fs.
+# With --live, put real URLs here.
+https://docs.example.com/getting-started
+https://docs.example.com/api
+https://blog.example.com/posts/1
+https://cdn.example.com/logo.png
+https://flaky.example.com/status
+https://busy.example.com/home
+https://slow.example.com/report
+https://docs.example.com/old-page
+https://down.example.com/
+https://broken.example.com/checkout
