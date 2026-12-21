@@ -3,8 +3,6 @@
   "Assemblies": [
     "FSharp.Core.dll",
     "Effect.dll",
-    "Effect.Concurrency.dll",
-    "Effect.DI.dll",
     "Effect.Contract.Tests.dll",
     "Effect.Coyote.Tests.dll"
   ]

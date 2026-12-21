@@ -19,7 +19,6 @@
   <ItemGroup>
     <ProjectReference Include="..\src\PriceWatch.fsproj" />
     <ProjectReference Include="..\..\..\src\Effect\Effect.fsproj" />
-    <ProjectReference Include="..\..\..\src\Effect.Concurrency\Effect.Concurrency.fsproj" />
   </ItemGroup>
 
 </Project>

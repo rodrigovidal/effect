@@ -6,8 +6,8 @@
     <PackageId>Effect</PackageId>
     <Version>0.1.0</Version>
     <Authors>Rodrigo Vidal Araujo</Authors>
-    <Description>Typed, composable effects for F#. Provides Effect&lt;R,E,A&gt; with typed errors, dependency injection via environment, computation expressions, retry/repeat schedules, and cooperative cancellation.</Description>
-    <PackageTags>effect;functional;fsharp;typed-errors;computation-expression;async;result</PackageTags>
+    <Description>Typed, composable effects for F# on .NET 10: typed errors, an environment for dependencies, retries and schedules, timeouts, cancellation, resource scopes, fibers, Ref/Deferred/Queue/Semaphore/Hub, push-based streams with backpressure, a TestClock, dependency layers, and HTTP, file system and console services with typed errors.</Description>
+    <PackageTags>effect;functional;fsharp;typed-errors;computation-expression;async;result;concurrency;fibers;streams;dependency-injection;zio</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryType>git</RepositoryType>
     <RepositoryUrl>https://github.com/rodrigovidal/effect</RepositoryUrl>
@@ -23,6 +23,24 @@
     <Compile Include="Builder.fs" />
     <Compile Include="Scope.fs" />
     <Compile Include="Schedule.fs" />
+    <Compile Include="Concurrency/Fiber.fs" />
+    <Compile Include="Concurrency/Ref.fs" />
+    <Compile Include="Concurrency/Deferred.fs" />
+    <Compile Include="Concurrency/Semaphore.fs" />
+    <Compile Include="Concurrency/Queue.fs" />
+    <Compile Include="Concurrency/Hub.fs" />
+    <Compile Include="Concurrency/Stream.fs" />
+    <Compile Include="Concurrency/TestClock.fs" />
+    <Compile Include="DI/Layer.fs" />
+    <Compile Include="Platform/PlatformError.fs" />
+    <Compile Include="Platform/HttpClient.fs" />
+    <Compile Include="Platform/FileSystem.fs" />
+    <Compile Include="Platform/Console.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The Coyote tests wait until every linked source is released before an exploration ends. -->
+    <InternalsVisibleTo Include="Effect.Coyote.Tests" />
   </ItemGroup>
 
 </Project>

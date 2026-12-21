@@ -1,6 +1,6 @@
 # Effect
 
-[![NuGet](https://img.shields.io/nuget/v/Effect.Concurrency.svg)](https://www.nuget.org/packages/Effect.Concurrency)
+[![NuGet](https://img.shields.io/nuget/v/Effect.svg)](https://www.nuget.org/packages/Effect)
 [![CI](https://github.com/rodrigovidal/effect/actions/workflows/ci.yml/badge.svg)](https://github.com/rodrigovidal/effect/actions/workflows/ci.yml)
 
 Typed, composable effects for F# on .NET 10.
@@ -19,12 +19,10 @@ New to it? The [guide](https://effect-fsharp.vercel.app/docs.html) goes from wha
 ## Install
 
 ```bash
-dotnet add package Effect.Concurrency   # brings in Effect
-dotnet add package Effect.DI            # optional: layers
-dotnet add package Effect.Platform      # optional: HTTP, files, console with typed errors
+dotnet add package Effect
 ```
 
-Requires .NET 10. 0.1.0 is the first release: the API may still change before 1.0.
+One package with no dependencies beyond FSharp.Core. Requires .NET 10. 0.1.0 is the first release: the API may still change before 1.0.
 
 ## What is it?
 
@@ -88,16 +86,14 @@ It's built on `Task`, so it calls and is called by ordinary .NET code: `Effect.f
 
 How does it compare with FsToolkit.ErrorHandling, LanguageExt, Polly or Rx, and when should you use those instead? See [docs/comparison.md](docs/comparison.md).
 
-## Packages
+## What's in the package
 
-Install only what you need:
-
-| Package | What it gives you |
+| Area | What it gives you |
 |---|---|
-| `Effect` | Core type, `effect { }` CE, combinators, schedules |
-| `Effect.DI` | Layer system for composable dependency injection |
-| `Effect.Concurrency` | Fibers, Ref, Deferred, Queue, Semaphore, Hub, Stream, TestClock |
-| `Effect.Platform` | HttpClient, FileSystem, Console with typed errors |
+| Core (`open Eff`) | The type, the `effect { }` CE, combinators, schedules, scopes, the clock |
+| Concurrency | Fibers, Ref, Deferred, Queue, Semaphore, Hub, Stream, TestClock, timeouts and races |
+| Layers | Composable dependency injection with resource safety |
+| Platform (`open Eff.Platform`) | HttpClient, FileSystem, Console with typed errors |
 
 ## Quick start
 
@@ -225,7 +221,7 @@ let getUser id : Effect<IAppEnv, AppError, User> =
 let result = getUser 1 |> Effect.run myEnv
 ```
 
-### Layers (Effect.DI)
+### Layers
 
 ```fsharp
 let dbLayer =
@@ -246,7 +242,7 @@ let result = Layer.buildAndRun appLayer (getUser 1)
 
 Within one build, a layer used in several places is built once and shared, and released once, after everything that depends on it. Sharing is per layer value and input: the same layer composed onto two different inputs gives two instances, and a failed or released instance is never handed out again. Mark a layer with `Layer.fresh` to get a new instance of it, and of everything it is made of, at every use. If building or releasing throws, every layer already built is still released.
 
-### Concurrency (Effect.Concurrency)
+### Concurrency
 
 ```fsharp
 // Ref: thread-safe mutable state
@@ -372,7 +368,7 @@ let pages =
     EffectConcurrency.forEachPar 10 urls fetchPage
 ```
 
-### Platform (Effect.Platform)
+### Platform
 
 ```fsharp
 open Eff.Platform
@@ -518,7 +514,7 @@ dotnet run --project examples/Example            # a tour of the core API
 dotnet run --project examples/sensor-pipeline    # debounce, groupedWithin, flatMapPar, Stream.retry/repeat
 dotnet run --project examples/job-queue          # worker pool: Queue, supervised fibers, Semaphore, clean shutdown
 dotnet run --project examples/event-bus          # Hub pub/sub, scoped subscriptions, Stream.partition/broadcast
-dotnet run --project examples/link-checker       # CLI wired with Layers: forEachPar, timeouts, retries, Effect.Platform
+dotnet run --project examples/link-checker       # CLI wired with Layers: forEachPar, timeouts, retries, HTTP and files
 dotnet test examples/testing/tests               # how to test Effect code: fakes, TestClock, defects, cancellation
 dotnet run --project examples/url-shortener      # web API (Firefly)
 dotnet run --project examples/todo-api           # web API (Firefly)

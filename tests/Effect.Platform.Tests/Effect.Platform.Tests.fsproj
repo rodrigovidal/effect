@@ -27,7 +27,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Effect\Effect.fsproj" />
-    <ProjectReference Include="..\..\src\Effect.Platform\Effect.Platform.fsproj" />
   </ItemGroup>
 
 </Project>

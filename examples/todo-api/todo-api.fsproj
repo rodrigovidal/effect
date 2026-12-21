@@ -14,8 +14,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Effect\Effect.fsproj" />
-    <ProjectReference Include="..\..\src\Effect.DI\Effect.DI.fsproj" />
-    <ProjectReference Include="..\..\src\Effect.Concurrency\Effect.Concurrency.fsproj" />
   </ItemGroup>
 
   <ItemGroup>

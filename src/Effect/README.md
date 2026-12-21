@@ -1,82 +1,47 @@
 # Effect
 
-Typed, composable effects for F#.
+Typed, composable effects for F# on .NET 10.
 
-An `Effect<'R, 'E, 'A>` is a lazy description of a program that requires an environment `'R`, can fail with a typed error `'E`, and produces a value `'A`.
+An `Effect<'R, 'E, 'A>` is a lazy description of a program that needs an environment `'R`, can fail with a typed error `'E`, and produces a value `'A`. Because nothing runs until you say so, you can retry it, time it out, run it in parallel and cancel it, and test all of that without waiting.
 
 ## Install
 
 ```bash
-dotnet add package Effect --prerelease
+dotnet add package Effect
 ```
+
+One package, no dependencies beyond FSharp.Core:
+
+- **Core** (`open Eff`): the type, the `effect { }` builder, typed errors, resources and scopes, schedules for retry and repeat, the clock.
+- **Concurrency**: `timeout`, `zipPar`, `forEachPar`, races, fibers, `Ref`, `Deferred`, `Queue`, `Semaphore`, `Hub`, push-based `Stream`s with backpressure, and `TestClock`.
+- **Layers**: build an application's services from other services, and release them in reverse.
+- **Platform** (`open Eff.Platform`): HttpClient, file system and console with typed errors and test doubles.
 
 ## Quick start
 
 ```fsharp
 open Eff
 
-type AppError = NotFound | Unauthorized
+type OrderError =
+    | NotFound of id: int
+    | Unavailable
 
-let program =
+let syncOrder (id: int) =
     effect {
-        let! x = Effect.succeed 10
-        let! y = Effect.succeed 20
-        return x + y
+        let! order =
+            fetchOrder id
+            |> EffectSchedule.retry (
+                Schedule.exponentialN (TimeSpan.FromMilliseconds 200.0) 3
+                |> Schedule.whileInput (fun e -> e = Unavailable))
+        do! saveOrder order
     }
+    |> EffectConcurrency.timeout (TimeSpan.FromSeconds 5.0)   // Ok None when it took too long
 
-let result = program |> Effect.run () |> fun t -> t.Result
-// Ok 30
+let! result = syncOrder 42 |> Effect.run env
 ```
 
-## Error handling
+## Learn more
 
-```fsharp
-let safe =
-    riskyOperation ()
-    |> Effect.catchAll (fun err ->
-        match err with
-        | NotFound -> Effect.succeed "default"
-        | other -> Effect.fail other)
-```
-
-## Environment / dependency injection
-
-```fsharp
-type IAppEnv =
-    abstract Db: IDatabase
-    abstract Logger: ILogger
-
-let getUser id : Effect<IAppEnv, AppError, User> =
-    effect {
-        let! env = Effect.env<IAppEnv, AppError>
-        let! user = Effect.fromTaskResult (fun () -> env.Db.FindById id)
-        return user
-    }
-
-let result = getUser 1 |> Effect.run myEnv
-```
-
-## Retry with schedules
-
-```fsharp
-let resilient =
-    fetchFromApi ()
-    |> EffectSchedule.retry (
-        Schedule.exponentialN (TimeSpan.FromMilliseconds 100.0) 3)
-```
-
-## Cooperative cancellation
-
-`CancellationToken` flows through the entire effect chain.
-
-```fsharp
-let cts = new CancellationTokenSource()
-cts.CancelAfter(1000)
-let! result = Effect.runWithCancellation myEnv cts.Token myEffect
-```
-
-## Related packages
-
-- **Effect.DI** — composable dependency injection layers
-- **Effect.Concurrency** — fibers, streams, concurrent data structures
-- **Effect.Platform** — HTTP, file system, console with typed errors
+- [The guide](https://effect-fsharp.vercel.app/docs.html), from what an effect is to streams, layers and tests that control time
+- [Website](https://effect-fsharp.vercel.app), with an interactive demo and examples
+- [Source and API overview](https://github.com/rodrigovidal/effect)

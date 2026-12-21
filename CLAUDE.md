@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 dotnet build                    # Build all projects
 dotnet test                     # Run all tests across 5 test projects plus the examples/testing tests (under a minute)
 dotnet test --filter "FullyQualifiedName~CoreTests"  # Run a single test file
-dotnet pack --configuration Release --output ./nupkgs  # Create NuGet packages
+dotnet pack --configuration Release --output ./nupkgs  # Create the NuGet package
 ```
 
 Benchmarks (always Release, otherwise BenchmarkDotNet measures a Debug build):
@@ -24,7 +24,7 @@ dotnet run --project examples/feed-aggregator
 dotnet run --project examples/sensor-pipeline   # console tour of debounce, groupedWithin, flatMapPar, retry/repeat
 dotnet run --project examples/job-queue        # supervised worker pool, Semaphore, Deferred, graceful shutdown
 dotnet run --project examples/event-bus        # Hub, scoped subscriptions, Stream.partition/broadcast
-dotnet run --project examples/link-checker     # Layers + Effect.Platform CLI, runs offline (--live for real HTTP)
+dotnet run --project examples/link-checker     # Layers + Platform CLI, runs offline (--live for real HTTP)
 dotnet test examples/testing/tests             # testing Effect code with fakes and TestClock
 ```
 
@@ -36,16 +36,18 @@ reportgenerator -reports:"coverage/**/coverage.cobertura.xml" -targetdir:coverag
 
 ## Architecture
 
-Four NuGet packages with explicit dependency layers — users install only what they need:
+One NuGet package, `Effect` (`src/Effect`), with no dependencies beyond FSharp.Core. Its sources are in folders by area:
 
 ```
-Effect                  ← no dependencies, core type + CE + combinators + schedules
-Effect.DI               ← depends on Effect, composable dependency injection layers
-Effect.Concurrency      ← depends on Effect, fibers/ref/deferred/queue/stream/testclock
-Effect.Platform          ← depends on Effect, http/filesystem/console with typed errors
+src/Effect/              core type + CE + combinators + schedules + scopes + clock
+src/Effect/Concurrency/  fibers/ref/deferred/semaphore/queue/hub/stream/testclock
+src/Effect/DI/           composable dependency injection layers
+src/Effect/Platform/     http/filesystem/console with typed errors (namespace Eff.Platform)
 ```
 
-All packages share the `Eff` namespace. The core type is:
+Until 0.2.0 these were four packages (Effect, Effect.Concurrency, Effect.DI, Effect.Platform); they were merged because none had dependencies of its own and the struct `Effect` already forced them to be released in lockstep. Split an area out again only if it gains an external dependency.
+
+Everything is in the `Eff` namespace, except Platform in `Eff.Platform`. The core type is:
 
 ```fsharp
 type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 'E>>)
@@ -61,7 +63,7 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 - **CancellationToken flows everywhere**: Threaded through the Effect type, used by sleep/queue/deferred/fibers.
 - **Three error channels**: expected failures are typed values (`Error 'E` in the `Result`); unexpected exceptions are defects and propagate as a faulted `Task`; cancellation and fiber interruption propagate as `OperationCanceledException`. `Effect.tryCatch` / `Effect.tryCatchTask` turn exceptions into typed errors. Don't catch exceptions into `'E` silently inside combinators. `try ... with` in `effect { }` does not catch cancellation of the effect's own token.
 - **Stack-safe, allocation-light runtime** (`Runtime` module in Core.fs): every combinator runs inner effects through `Runtime.invoke`, which turns synchronous throws into faulted tasks and hops to a fresh thread-pool stack when `RuntimeHelpers.TryEnsureSufficientExecutionStack()` fails. `Runtime.bindTask` continues already-completed tasks without a `task { }` state machine. New combinators should use both instead of `task { match! f r ct ... }`.
-- **`Effect` is a struct single-case union**, so wrapping a function costs no extra allocation (about 20% faster on bind chains, Ref and Queue). Because that makes the packages binary-coupled, `src/Directory.Build.targets` pins every inter-package NuGet dependency to the exact version (`[x]`): the four packages are always released and upgraded together.
+- **`Effect` is a struct single-case union**, so wrapping a function costs no extra allocation (about 20% faster on bind chains, Ref and Queue). Code compiled against one version of the struct doesn't load against another, which is one reason the library is a single package.
 - **Queue wraps Channel<T>**: `System.Threading.Channels` under the hood for performance.
 - **Push-based Stream**: `Stream<'R,'E,'A>` uses an emit callback for natural backpressure. `emit` returns `Task<bool>` ("want more?"): early termination (`take`, `takeWhile`, `runHead`, an error in `mapEffect`) returns `false` instead of cancelling. The token means only real cancellation, and producers end with `OperationCanceledException`, never a partial `Ok`. Synchronous producer loops yield every 1024 items so an infinite stream can't block its caller.
 - **Time goes through `Clock`** (Core.fs): `Effect.sleep`, schedule delays, `timeout` and `Stream.throttle` wait on `Clock.current()`, an `AsyncLocal` set by `Clock.withClock` (so it flows to forked fibers). Never call `Task.Delay` directly in a combinator; `TestClock` implements `IClock`.
@@ -72,9 +74,7 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 
 ## File Compile Order (F# requires explicit ordering)
 
-- **Effect:** Core.fs -> Builder.fs -> Scope.fs -> Schedule.fs
-- **Effect.Concurrency:** Fiber.fs -> Ref.fs -> Deferred.fs -> Semaphore.fs -> Queue.fs -> Hub.fs -> Stream.fs -> TestClock.fs
-- **Effect.Platform:** PlatformError.fs -> HttpClient.fs -> FileSystem.fs -> Console.fs
+Core.fs -> Builder.fs -> Scope.fs -> Schedule.fs -> Concurrency/Fiber.fs -> Ref.fs -> Deferred.fs -> Semaphore.fs -> Queue.fs -> Hub.fs -> Stream.fs -> TestClock.fs -> DI/Layer.fs -> Platform/PlatformError.fs -> HttpClient.fs -> FileSystem.fs -> Console.fs
 
 ## Module Naming Conventions
 
@@ -93,7 +93,7 @@ type Effect<'R, 'E, 'A> = Effect of ('R -> CancellationToken -> Task<Result<'A, 
 - **ci.yml**: Builds, tests, generates coverage, packs on push/PR to main
 - **publish.yml**: Triggered by `v*` tags (or run by hand with a tag, to retry a failed publish). Packs with the tag version, pushes to NuGet with trusted publishing (OIDC through `NuGet/login`, in the `release` environment, whose `NUGET_USER` secret is the nuget.org profile name; no API key), and creates a GitHub release.
 
-Tag to publish: `git tag v0.1.0-alpha.3 && git push origin v0.1.0-alpha.3`
+Tag to publish: `git tag v0.2.0 && git push origin v0.2.0`
 
 ## Target Framework
 
