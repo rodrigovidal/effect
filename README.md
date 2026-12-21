@@ -1,15 +1,30 @@
 # Effect
 
-Typed, composable effects for F#.
+[![NuGet](https://img.shields.io/nuget/v/Effect.Concurrency.svg)](https://www.nuget.org/packages/Effect.Concurrency)
+[![CI](https://github.com/rodrigovidal/effect/actions/workflows/ci.yml/badge.svg)](https://github.com/rodrigovidal/effect/actions/workflows/ci.yml)
+
+Typed, composable effects for F# on .NET 10.
 
 ```fsharp
 let getUser (id: int) : Effect<IAppEnv, AppError, User> =
     effect {
-        let! repo = Service.userRepo
-        let! user = Effect.fromTaskResult (fun () -> repo.FindById id)
+        let! env = Effect.env<IAppEnv, AppError>
+        let! user = Effect.fromTaskResult (fun () -> env.Users.FindById id)
         return user
     }
 ```
+
+New to it? The [guide](https://effect-fsharp.vercel.app/docs.html) goes from what an effect is to streams, layers and tests that control time. The [website](https://effect-fsharp.vercel.app) has an interactive demo and runnable examples.
+
+## Install
+
+```bash
+dotnet add package Effect.Concurrency   # brings in Effect
+dotnet add package Effect.DI            # optional: layers
+dotnet add package Effect.Platform      # optional: HTTP, files, console with typed errors
+```
+
+Requires .NET 10. 0.1.0 is the first release: the API may still change before 1.0.
 
 ## What is it?
 
@@ -81,7 +96,7 @@ Install only what you need:
 |---|---|
 | `Effect` | Core type, `effect { }` CE, combinators, schedules |
 | `Effect.DI` | Layer system for composable dependency injection |
-| `Effect.Concurrency` | Fibers, Ref, Deferred, Queue, Stream, TestClock |
+| `Effect.Concurrency` | Fibers, Ref, Deferred, Queue, Semaphore, Hub, Stream, TestClock |
 | `Effect.Platform` | HttpClient, FileSystem, Console with typed errors |
 
 ## Quick start
