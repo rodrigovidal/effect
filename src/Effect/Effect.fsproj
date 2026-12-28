@@ -25,6 +25,7 @@
     <Compile Include="Schedule.fs" />
     <Compile Include="Concurrency/Fiber.fs" />
     <Compile Include="Concurrency/Ref.fs" />
+    <Compile Include="StaticBuilder.fs" />
     <Compile Include="Concurrency/Deferred.fs" />
     <Compile Include="Concurrency/Semaphore.fs" />
     <Compile Include="Concurrency/Queue.fs" />
